@@ -1,5 +1,6 @@
-//! Formatted email bodies: blocks of styled text with inline links, built from
-//! an HTML part (see [`html`]) or a plain-text part, for the reading pane.
+//! Formatted email bodies: blocks of styled text with inline links, and
+//! images, built from an HTML part (see [`html`]) or a plain-text part, for
+//! the reading pane.
 
 mod html;
 
@@ -18,9 +19,15 @@ pub const MUTED: u8 = 1 << 5;
 /// Gap left by one blank line between blocks, in points.
 pub const BLANK_LINE: f32 = 18.0;
 
+/// Version of the converter output. Cached bodies with an older version are
+/// downloaded and converted again.
+pub const FORMAT: u8 = 1;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RichBody {
     pub blocks: Vec<Block>,
+    #[serde(rename = "v", default)]
+    pub format: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +40,8 @@ pub enum BlockKind {
     Button,
     /// Horizontal rule.
     Rule,
+    /// One or more images side by side, wrapping onto more rows if needed.
+    Images,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +64,29 @@ pub struct Block {
     pub marker: Option<String>,
     #[serde(rename = "c", default, skip_serializing_if = "is_default")]
     pub center: bool,
+    /// The images of an [`BlockKind::Images`] block.
+    #[serde(rename = "p", default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Picture>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// An `http` or `https` URL.
+    #[serde(rename = "u")]
+    pub src: String,
+    #[serde(rename = "a", default, skip_serializing_if = "String::is_empty")]
+    pub alt: String,
+    /// Width set by the sender in points; 0 when unset.
+    #[serde(rename = "w", default, skip_serializing_if = "is_default")]
+    pub width: u16,
+    /// Width set by the sender as a percentage of the email's width; 0 when unset.
+    #[serde(rename = "pc", default, skip_serializing_if = "is_default")]
+    pub percent: u8,
+    /// Height set by the sender in points; 0 when unset.
+    #[serde(rename = "h", default, skip_serializing_if = "is_default")]
+    pub height: u16,
+    #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +108,12 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 impl Block {
+    /// The block's text; for images, their alt text.
     pub fn text(&self) -> String {
+        if self.kind == BlockKind::Images {
+            let alts: Vec<&str> = self.images.iter().map(|p| p.alt.as_str()).filter(|a| !a.is_empty()).collect();
+            return alts.join(" ");
+        }
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
 }
@@ -136,7 +173,7 @@ impl RichBody {
             lines.push(line);
         }
         close(&mut blocks, &mut lines, gap, depth);
-        Self { blocks }
+        Self { blocks, format: FORMAT }
     }
 
     /// Readable plain text for rules, AI prompts and snippets. With
@@ -151,12 +188,10 @@ impl RichBody {
                     out.push('\n');
                 }
             }
-            for span in &block.spans {
-                if let Some(link) = span.link.as_deref()
-                    && link != span.text.trim()
-                    && !link.starts_with("mailto:")
-                    && !links.contains(&link)
-                {
+            let span_links = block.spans.iter().filter_map(|s| Some((s.link.as_deref()?, s.text.trim())));
+            let image_links = block.images.iter().filter_map(|p| Some((p.link.as_deref()?, "")));
+            for (link, text) in span_links.chain(image_links) {
+                if link != text && !link.starts_with("mailto:") && !links.contains(&link) {
                     links.push(link);
                 }
             }

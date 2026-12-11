@@ -20,6 +20,7 @@ const LIST_STEP: f32 = 24.0;
 /// and quotes behind a left bar. `rich` is the formatted HTML body; without
 /// it, `body` is laid out as plain text.
 pub fn render_email_body(ui: &mut Ui, body: &str, rich: Option<&RichBody>) {
+    forget_other_images(ui, rich);
     match rich {
         Some(rich) => render_rich(ui, rich),
         None => {
@@ -67,6 +68,7 @@ fn render_rich(ui: &mut Ui, body: &RichBody) {
                             ui.painter().rect_filled(rect, CornerRadius::ZERO, c.border_subtle);
                         }
                         BlockKind::Button => email_button(ui, block, c),
+                        BlockKind::Images => image_rows(ui, block, c),
                         BlockKind::Text | BlockKind::Pre => text_block(ui, block, c),
                     });
                 });
@@ -181,6 +183,134 @@ fn paint_marker(ui: &mut Ui, marker: &str, block: &Block, c: Colors) {
     let galley = ui.painter().layout_no_wrap(marker.to_owned(), theme::font_regular(size), color);
     let (rect, _) = ui.allocate_exact_size(vec2(LIST_STEP, galley.size().y), egui::Sense::hover());
     ui.painter().galley(pos2(rect.right() - 8.0 - galley.size().x, rect.top()), galley, color);
+}
+
+const IMAGE_GAP: f32 = 4.0;
+
+enum Picture<'a> {
+    /// Loaded, with its display size.
+    Ready(&'a body::Picture, egui::Vec2),
+    /// Downloading; the space it will take, when the sender gave its size.
+    Pending(egui::Vec2),
+    /// Failed to load; its alt text.
+    Failed(Arc<egui::Galley>),
+}
+
+impl Picture<'_> {
+    fn size(&self) -> egui::Vec2 {
+        match self {
+            Picture::Ready(_, size) | Picture::Pending(size) => *size,
+            Picture::Failed(galley) => galley.size(),
+        }
+    }
+}
+
+/// Lay out a block's images in rows that fit the pane, aligned like the block.
+fn image_rows(ui: &mut Ui, block: &Block, c: Colors) {
+    let avail = ui.available_width();
+    let pictures: Vec<Picture> = block.images.iter().map(|p| load_picture(ui, p, avail, c)).collect();
+    // Each row with its width.
+    let mut rows: Vec<(Vec<Picture>, f32)> = Vec::new();
+    for picture in pictures {
+        let w = picture.size().x;
+        match rows.last_mut() {
+            Some((row, width)) if *width + IMAGE_GAP + w <= avail => {
+                *width += IMAGE_GAP + w;
+                row.push(picture);
+            }
+            _ => rows.push((vec![picture], w)),
+        }
+    }
+    for (i, (row, width)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            ui.add_space(IMAGE_GAP);
+        }
+        ui.horizontal(|ui| {
+            if block.center {
+                ui.add_space(((avail - width) / 2.0).max(0.0));
+            }
+            ui.spacing_mut().item_spacing.x = IMAGE_GAP;
+            for picture in row {
+                show_picture(ui, picture, c);
+            }
+        });
+    }
+}
+
+fn load_picture<'a>(ui: &Ui, p: &'a body::Picture, avail: f32, c: Colors) -> Picture<'a> {
+    let declared_w = (p.width > 0).then(|| f32::from(p.width));
+    let declared_h = (p.height > 0).then(|| f32::from(p.height));
+    let fit = |size: egui::Vec2| size * (avail / size.x.max(1.0)).min(1.0);
+    match egui::Image::new(p.src.as_str()).load_for_size(ui.ctx(), vec2(avail, f32::INFINITY)) {
+        Ok(egui::load::TexturePoll::Ready { texture }) if texture.size.x > 0.0 && texture.size.y > 0.0 => {
+            let t = texture.size;
+            // A percentage width is of the pane, but never past the image's own width.
+            let declared_w = match p.percent {
+                0 => declared_w,
+                pct => Some((avail * f32::from(pct) / 100.0).min(t.x)),
+            };
+            let declared_h = if p.percent > 0 { None } else { declared_h };
+            let size = match (declared_w, declared_h) {
+                (Some(w), Some(h)) => vec2(w, h),
+                (Some(w), None) => vec2(w, w * t.y / t.x),
+                (None, Some(h)) => vec2(h * t.x / t.y, h),
+                (None, None) => t,
+            };
+            Picture::Ready(p, fit(size))
+        }
+        Ok(egui::load::TexturePoll::Pending { .. }) => match (declared_w, declared_h) {
+            (Some(w), Some(h)) => Picture::Pending(fit(vec2(w, h))),
+            _ => Picture::Pending(egui::Vec2::ZERO),
+        },
+        _ => {
+            let galley = ui.painter().layout_no_wrap(p.alt.clone(), theme::font_regular(13.0), c.text_muted);
+            Picture::Failed(galley)
+        }
+    }
+}
+
+fn show_picture(ui: &mut Ui, picture: Picture, c: Colors) {
+    match picture {
+        Picture::Ready(p, size) => {
+            let sense = if p.link.is_some() { egui::Sense::click() } else { egui::Sense::hover() };
+            let response = ui.add(egui::Image::new(p.src.as_str()).fit_to_exact_size(size).sense(sense));
+            if let Some(url) = &p.link {
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                response.on_hover_text_at_pointer(link_label(url));
+            } else if !p.alt.is_empty() {
+                response.on_hover_text_at_pointer(&p.alt);
+            }
+        }
+        Picture::Pending(size) => {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(4), c.bg_sidebar);
+        }
+        Picture::Failed(galley) => {
+            let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+            ui.painter().galley(rect.min, galley, c.text_muted);
+        }
+    }
+}
+
+/// Free the images of the previously shown email once another one is shown.
+fn forget_other_images(ui: &Ui, rich: Option<&RichBody>) {
+    let srcs = || rich.into_iter().flat_map(|r| &r.blocks).flat_map(|b| &b.images).map(|p| p.src.as_str());
+    let hash = egui::util::hash(srcs().collect::<Vec<_>>());
+    let id = egui::Id::unique("email_body_images");
+    let previous: Option<(u64, Arc<Vec<String>>)> = ui.data(|d| d.get_temp(id));
+    if previous.as_ref().is_some_and(|(h, _)| *h == hash) {
+        return;
+    }
+    let current: Vec<String> = srcs().map(str::to_owned).collect();
+    if let Some((_, old)) = previous {
+        for src in old.iter().filter(|s| !current.contains(s)) {
+            ui.ctx().forget_image(src);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (hash, Arc::new(current))));
 }
 
 /// A link the sender styled as a button.

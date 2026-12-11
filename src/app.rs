@@ -332,6 +332,7 @@ impl GatekeepApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (config, config_err) = Config::load();
         theme::install(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.set_theme(match config.theme {
             crate::config::ThemeChoice::System => egui::ThemePreference::System,
             crate::config::ThemeChoice::Light => egui::ThemePreference::Light,

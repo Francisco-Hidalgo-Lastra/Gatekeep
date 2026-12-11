@@ -66,10 +66,14 @@ pub fn load_account(email: &str) -> Option<AccountCache> {
     if cache.version != CACHE_VERSION || !cache.account.eq_ignore_ascii_case(email) {
         return None;
     }
-    // HTML bodies cached before formatted bodies existed were flattened to
-    // text. Download them again.
+    // Download HTML bodies again when they were converted by an older version,
+    // or flattened to text before formatted bodies existed.
     for m in &mut cache.messages {
-        if m.body_loaded && m.rich.is_none() && m.body_part.as_ref().is_some_and(|p| p.is_html) {
+        let outdated = match &m.rich {
+            Some(rich) => rich.format < crate::body::FORMAT,
+            None => m.body_part.as_ref().is_some_and(|p| p.is_html),
+        };
+        if m.body_loaded && outdated {
             m.body_loaded = false;
         }
     }

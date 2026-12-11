@@ -8,8 +8,10 @@ base64 = "0.22.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 directories = "6.0.0"
 eframe = { version = "0.37.0", features = ["persistence"] }
+egui_extras = { version = "0.37.0", default-features = false, features = ["http", "image", "gif", "webp"] }
 env_logger = "0.11.11"
 html5ever = "0.40"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
 imap-proto = "0.16.7"
 keyring = "4.2.0"
