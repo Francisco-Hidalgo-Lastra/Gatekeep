@@ -5,8 +5,8 @@
 //! font sizes, bold/italic/underline, links, lists, quotes, centered text and
 //! button-styled links. Content the sender hides (preheaders, spacers) is left
 //! out of the body and returned separately for the inbox snippet. Colors and
-//! fonts are dropped so every email reads in the app's theme. Images keep
-//! their URL, size and link; tracking pixels are dropped.
+//! fonts are dropped so every email reads in the app's theme, and images show
+//! as their alt text.
 
 use std::rc::Rc;
 
@@ -15,8 +15,7 @@ use html5ever::{Attribute, ParseOpts, parse_document};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
 use super::{
-    BLANK_LINE, BOLD, Block, BlockKind, FORMAT, ITALIC, MONO, MUTED, Picture, RichBody, STRIKE, Span, UNDERLINE,
-    push_span,
+    BLANK_LINE, BOLD, Block, BlockKind, FORMAT, ITALIC, MONO, MUTED, RichBody, STRIKE, Span, UNDERLINE, push_span,
 };
 
 /// Font size emails assume when they don't set one, for `em` and `%` sizes.
@@ -69,8 +68,6 @@ struct Start {
 struct Builder {
     blocks: Vec<Block>,
     spans: Vec<Span>,
-    /// Images of the current block. A block holds either text or images.
-    images: Vec<Picture>,
     start: Option<Start>,
     /// Every span of the current block is part of a button-styled link.
     button: bool,
@@ -120,8 +117,12 @@ impl Builder {
         match tag {
             "br" => return self.line_break(&ctx),
             "img" => {
-                if !ctx.hidden {
-                    self.image(attrs, &css, &mut ctx);
+                // Images aren't downloaded. Their alt text stands in for them,
+                // as in webmail with images blocked. Tracking pixels have none.
+                let tiny = ["width", "height"].iter().any(|a| attr(attrs, a).and_then(length).is_some_and(|v| v <= 2.0));
+                if let Some(alt) = attr(attrs, "alt").map(str::trim).filter(|a| !a.is_empty() && !tiny) {
+                    ctx.style |= MUTED;
+                    self.text(&format!(" {alt} "), &ctx);
                 }
                 return;
             }
@@ -176,42 +177,6 @@ impl Builder {
             self.add_margin(h);
         }
         self.add_margin(bottom);
-    }
-
-    fn image(&mut self, attrs: &[Attribute], css: &Css, ctx: &mut Ctx) {
-        // The style attribute overrides the width and height attributes.
-        let dim = |name: &str| css.get(name).or_else(|| attr(attrs, name)).map(str::trim);
-        let width = dim("width");
-        let height = dim("height").and_then(length);
-        let percent = width.and_then(|w| w.strip_suffix('%')).and_then(|p| p.trim().parse::<f32>().ok());
-        let width = width.and_then(length);
-        if width.is_some_and(|w| w <= 2.0) || height.is_some_and(|h| h <= 2.0) {
-            return; // Tracking pixel or spacer.
-        }
-        let alt = attr(attrs, "alt").map(str::trim).unwrap_or_default();
-        let src = attr(attrs, "src").map(str::trim).unwrap_or_default();
-        let lower = src.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-            // Inline attachments (`cid:`) and data URLs aren't loaded; show the alt text.
-            if !alt.is_empty() {
-                ctx.style |= MUTED;
-                self.text(&format!(" {alt} "), ctx);
-            }
-            return;
-        }
-        if !self.spans.is_empty() {
-            self.flush();
-        }
-        self.begin(ctx);
-        let to_u16 = |v: f32| v.round().clamp(0.0, f32::from(u16::MAX)) as u16;
-        self.images.push(Picture {
-            src: src.to_owned(),
-            alt: alt.to_owned(),
-            width: width.map_or(0, to_u16),
-            percent: percent.map_or(0, |p| p.round().clamp(1.0, 100.0) as u8),
-            height: height.map_or(0, to_u16),
-            link: ctx.link.as_deref().map(str::to_owned),
-        });
     }
 
     /// Formatting implied by the tag and its presentational attributes.
@@ -346,14 +311,6 @@ impl Builder {
         if !joinable || cells.len() < 2 {
             return;
         }
-        let image_row = cells.iter().all(|b| {
-            b.kind == BlockKind::Images && b.marker.is_none() && b.quote == cells[0].quote && b.indent == cells[0].indent
-        });
-        if image_row {
-            let rest: Vec<Block> = self.blocks.drain(first + 1..).collect();
-            self.blocks[first].images.extend(rest.into_iter().flat_map(|b| b.images));
-            return;
-        }
         let same_layout = cells.iter().all(|b| {
             b.kind == BlockKind::Text && b.marker.is_none() && b.quote == cells[0].quote && b.indent == cells[0].indent
         });
@@ -386,9 +343,6 @@ impl Builder {
         if ctx.pre {
             let text: String = s.chars().filter(|c| *c != '\r').collect::<String>().replace('\t', "    ");
             if !text.is_empty() {
-                if !self.images.is_empty() {
-                    self.flush();
-                }
                 self.begin(ctx);
                 self.push(&text.replace('\u{a0}', " "), ctx);
             }
@@ -415,9 +369,6 @@ impl Builder {
     fn emit(&mut self, run: &mut String, ctx: &Ctx) {
         if run.is_empty() {
             return;
-        }
-        if !self.images.is_empty() {
-            self.flush();
         }
         self.begin(ctx);
         if std::mem::take(&mut self.space)
@@ -462,11 +413,6 @@ impl Builder {
         if ctx.hidden || ctx.zero_font {
             return;
         }
-        if !self.images.is_empty() {
-            // Ends the line of images.
-            self.flush();
-            return;
-        }
         if self.spans.is_empty() {
             self.blank += 1;
         } else {
@@ -484,23 +430,8 @@ impl Builder {
         self.space = false;
         let Some(start) = self.start.take() else {
             self.spans.clear();
-            self.images.clear();
             return;
         };
-        if !self.images.is_empty() {
-            self.spans.clear();
-            let images = std::mem::take(&mut self.images);
-            self.push_block(Block {
-                kind: BlockKind::Images,
-                images,
-                quote: start.quote,
-                indent: start.indent,
-                center: start.center,
-                marker: start.marker,
-                ..Block::default()
-            });
-            return;
-        }
         let mut spans = std::mem::take(&mut self.spans);
         // A trailing <br> ends the line; each further one leaves a blank line.
         let mut breaks = 0;
@@ -824,28 +755,11 @@ mod tests {
     }
 
     #[test]
-    fn images_keep_size_and_link() {
-        let html = r#"<p>Hi<img src="https://x.io/a.png" alt="Logo" width="200" style="width:120px;height:40px">
-            <img src="https://x.io/p.gif" width="1" height="1"><img src="cid:sig" alt="Signature">
-            <a href="https://x.io"><img src="https://x.io/b.png" width="100%"></a></p>"#;
+    fn images_show_alt_text() {
+        let html = r#"<p><img src="a.png" alt="Logo"><img src="p.gif" width="1" height="1" alt="pixel"><img src="b.png"></p>"#;
         let (b, _) = from_html(html);
-        assert_eq!(b.blocks.len(), 4);
-        assert_eq!(texts(&b), ["Hi", "Logo", "Signature", ""]);
-        let logo = &b.blocks[1].images[0];
-        assert_eq!((logo.width, logo.height, logo.percent), (120, 40, 0));
-        assert_eq!(b.blocks[2].spans[0].style, MUTED);
-        let banner = &b.blocks[3].images[0];
-        assert_eq!((banner.percent, banner.link.as_deref()), (100, Some("https://x.io")));
-    }
-
-    #[test]
-    fn image_cells_share_a_row() {
-        let html = r#"<table><tr><td><a href="https://fb.com"><img src="https://x.io/fb.png" alt="Facebook"></a></td>
-            <td><table><tr><td><img src="https://x.io/ig.png" alt="Instagram"></td></tr></table></td></tr></table>"#;
-        let (b, _) = from_html(html);
-        assert_eq!(b.blocks.len(), 1);
-        assert_eq!(b.blocks[0].kind, BlockKind::Images);
-        assert_eq!(texts(&b), ["Facebook Instagram"]);
+        assert_eq!(texts(&b), ["Logo"]);
+        assert_eq!(b.blocks[0].spans[0].style, MUTED);
     }
 
     #[test]
