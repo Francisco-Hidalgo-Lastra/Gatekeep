@@ -104,6 +104,7 @@ impl Default for Rule {
 
 impl Rule {
     /// Does this rule match the message? Disabled rules never match.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn matches(&self, msg: &Message) -> bool {
         if !self.enabled {
             return false;
@@ -144,6 +145,7 @@ impl Rule {
 }
 
 /// An address matches if its email, display name, or the full "Name <email>" form matches.
+#[cfg_attr(not(test), allow(dead_code))]
 fn address_matches(addr: &Address, test: &impl Fn(&str) -> bool) -> bool {
     test(&addr.email) || (!addr.name.is_empty() && test(&addr.name)) || test(&addr.to_string())
 }
@@ -173,21 +175,130 @@ impl Verdict {
     }
 }
 
-/// Evaluate all rules against a message. All matching rules apply, so a
-/// message can be both highlighted and low priority.
-pub fn evaluate(rules: &[Rule], msg: &Message) -> Verdict {
-    let mut v = Verdict::default();
-    for (i, rule) in rules.iter().enumerate() {
-        if rule.matches(msg) {
-            v.matched.push(i);
-            match rule.action {
-                Action::Hide => v.hidden = true,
-                Action::LowPriority => v.low_priority = true,
-                Action::Highlight => v.highlight = true,
+/// Pre-normalized rule list for fast batch evaluation across many messages.
+pub struct CompiledRules {
+    rules: Vec<CompiledRule>,
+    needs_sender: bool,
+    needs_recipient: bool,
+    needs_subject: bool,
+    needs_body: bool,
+}
+
+struct CompiledRule {
+    index: usize,
+    field: Field,
+    kind: MatchKind,
+    pattern: String,
+    action: Action,
+}
+
+impl CompiledRules {
+    pub fn compile(rules: &[Rule]) -> Self {
+        let mut compiled = Vec::new();
+        let (mut needs_sender, mut needs_recipient, mut needs_subject, mut needs_body) =
+            (false, false, false, false);
+        for (index, rule) in rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
             }
+            let pattern = rule.pattern.trim().to_lowercase();
+            if pattern.is_empty() {
+                continue;
+            }
+            match rule.field {
+                Field::Sender => needs_sender = true,
+                Field::Recipient => needs_recipient = true,
+                Field::Subject => needs_subject = true,
+                Field::Body => needs_body = true,
+            }
+            compiled.push(CompiledRule {
+                index,
+                field: rule.field,
+                kind: rule.kind,
+                pattern,
+                action: rule.action,
+            });
+        }
+        Self {
+            rules: compiled,
+            needs_sender,
+            needs_recipient,
+            needs_subject,
+            needs_body,
         }
     }
-    v
+
+    /// Evaluate all compiled rules against `msg`, lowercasing each needed field at most once.
+    pub fn evaluate(&self, msg: &Message) -> Verdict {
+        if self.rules.is_empty() {
+            return Verdict::default();
+        }
+        let sender = self
+            .needs_sender
+            .then(|| msg.from.as_ref().map(NormalizedAddr::new))
+            .flatten();
+        let recipients: Vec<NormalizedAddr> = if self.needs_recipient {
+            msg.to.iter().chain(&msg.cc).map(NormalizedAddr::new).collect()
+        } else {
+            Vec::new()
+        };
+        let subject = self.needs_subject.then(|| msg.subject.trim().to_lowercase());
+        let body = self.needs_body.then(|| {
+            if msg.body.trim().is_empty() {
+                msg.snippet.trim().to_lowercase()
+            } else {
+                msg.body.trim().to_lowercase()
+            }
+        });
+
+        let mut v = Verdict::default();
+        for r in &self.rules {
+            let matched = match r.field {
+                Field::Sender => sender.as_ref().is_some_and(|a| a.matches(r.kind, &r.pattern)),
+                Field::Recipient => recipients.iter().any(|a| a.matches(r.kind, &r.pattern)),
+                Field::Subject => subject.as_deref().is_some_and(|s| text_matches(r.kind, s, &r.pattern)),
+                Field::Body => body.as_deref().is_some_and(|b| text_matches(r.kind, b, &r.pattern)),
+            };
+            if matched {
+                v.matched.push(r.index);
+                match r.action {
+                    Action::Hide => v.hidden = true,
+                    Action::LowPriority => v.low_priority = true,
+                    Action::Highlight => v.highlight = true,
+                }
+            }
+        }
+        v
+    }
+}
+
+struct NormalizedAddr {
+    email: String,
+    name: String,
+    full: String,
+}
+
+impl NormalizedAddr {
+    fn new(addr: &Address) -> Self {
+        Self {
+            email: addr.email.trim().to_lowercase(),
+            name: addr.name.trim().to_lowercase(),
+            full: addr.to_string().trim().to_lowercase(),
+        }
+    }
+
+    fn matches(&self, kind: MatchKind, pattern: &str) -> bool {
+        text_matches(kind, &self.email, pattern)
+            || (!self.name.is_empty() && text_matches(kind, &self.name, pattern))
+            || text_matches(kind, &self.full, pattern)
+    }
+}
+
+/// Evaluate all rules against a message. All matching rules apply, so a
+/// message can be both highlighted and low priority.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn evaluate(rules: &[Rule], msg: &Message) -> Verdict {
+    CompiledRules::compile(rules).evaluate(msg)
 }
 
 #[cfg(test)]
@@ -214,6 +325,9 @@ mod tests {
             body: "Hello,\nHere is your UNSUBSCRIBE link.".into(),
             date: None,
             unread: true,
+            size: 0,
+            body_loaded: true,
+            body_part: None,
         }
     }
 
@@ -340,5 +454,19 @@ mod tests {
         let rules = vec![rule(Field::Subject, MatchKind::Contains, "digest", Action::Highlight)];
         let v = evaluate(&rules, &msg());
         assert!(!v.hidden && v.highlight);
+    }
+
+    #[test]
+    fn compiled_rules_match_batch_consistently() {
+        let rules = vec![
+            rule(Field::Sender, MatchKind::Contains, "acme", Action::LowPriority),
+            rule(Field::Body, MatchKind::Contains, "unsubscribe", Action::Highlight),
+            rule(Field::Recipient, MatchKind::Equals, "me@example.com", Action::Highlight),
+        ];
+        let compiled = CompiledRules::compile(&rules);
+        let m = msg();
+        let v = compiled.evaluate(&m);
+        assert!(v.low_priority && v.highlight && !v.hidden);
+        assert_eq!(v.matched, vec![0, 1, 2]);
     }
 }

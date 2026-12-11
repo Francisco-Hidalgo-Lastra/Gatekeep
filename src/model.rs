@@ -1,8 +1,9 @@
 //! Internal message types, independent of the Gmail API's JSON shapes.
 
 use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Address {
     pub name: String,
     pub email: String,
@@ -25,7 +26,34 @@ impl Address {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Location and encoding of a message's readable text MIME part, discovered
+/// from IMAP `BODYSTRUCTURE` so we can fetch only the text part without
+/// downloading attachments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyPartHint {
+    /// IMAP MIME part path (e.g. `[1]` -> `"1"`, `[1, 2]` -> `"1.2"`).
+    pub section: Vec<u32>,
+    /// True if `text/html`, false if `text/plain`.
+    pub is_html: bool,
+    /// Charset parameter from Content-Type (empty defaults to UTF-8).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub charset: String,
+    /// Content-Transfer-Encoding (e.g. `"base64"`, `"quoted-printable"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub encoding: String,
+    /// Encoded size of this part in bytes.
+    #[serde(default)]
+    pub octets: u32,
+}
+
+impl BodyPartHint {
+    /// Format the IMAP section path, e.g. `[1, 2]` -> `"1.2"`.
+    pub fn section_str(&self) -> String {
+        self.section.iter().map(u32::to_string).collect::<Vec<_>>().join(".")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     /// Address of the account it belongs to (filled in by the worker). UIDs are
     /// only unique within one account, so the UI keys messages by both.
@@ -43,6 +71,15 @@ pub struct Message {
     pub body: String,
     pub date: Option<DateTime<Local>>,
     pub unread: bool,
+    /// RFC822.SIZE reported by the server (0 if unknown).
+    #[serde(default)]
+    pub size: u32,
+    /// True once the body has been fetched (or determined unavailable/empty).
+    #[serde(default)]
+    pub body_loaded: bool,
+    /// Best text/plain or text/html MIME part from `BODYSTRUCTURE`, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_part: Option<BodyPartHint>,
 }
 
 impl Message {
@@ -196,6 +233,9 @@ mod tests {
             body: String::new(),
             date: None,
             unread: false,
+            size: 0,
+            body_loaded: true,
+            body_part: None,
         };
         assert_eq!(
             m.web_url(None).unwrap(),

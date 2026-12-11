@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local};
+use chrono::{DateTime, Datelike, Local, NaiveDate};
 use eframe::egui;
 
 use crate::auth::{self, Account, CredentialStore, Provider};
+use crate::cache::{self, AccountCache, CacheWriter};
 use crate::config::Config;
-use crate::filter::{self, DeleteFilter, Search};
+use crate::filter::{self, BlockedMatcher, DeleteFilter, Search};
 use crate::mail::InboxSync;
 use crate::model::Message;
 use crate::ollama::{self, AiCommand, AiEvent, AiHandle, JobId};
-use crate::rules::{self, Verdict};
+use crate::rules::{CompiledRules, Field, Verdict};
 use crate::theme;
-use crate::worker::{self, AccountInfo, Command, Event, WorkerHandle};
+use crate::worker::{self, AccountInfo, BodyTarget, CmdId, Command, Event, WorkerHandle};
 
 /// Auto-refresh choices offered in the toolbar, in minutes (0 = off).
 const AUTO_REFRESH_CHOICES: [u32; 5] = [0, 1, 5, 15, 30];
@@ -92,6 +93,18 @@ pub struct GatekeepApp {
     /// Showing the combined INBOX of every account instead of the active one.
     all_accounts: bool,
     inbox: Inbox,
+    /// Per-account in-memory inbox caches (backed by disk cache) for instant
+    /// startup and 0ms account switching.
+    account_caches: HashMap<String, AccountCache>,
+    cache_writer: CacheWriter,
+    /// Messages with an in-flight on-demand body fetch.
+    body_requested: HashSet<MsgKey>,
+    /// Pre-normalized block-list lookup (rebuilt only when `config.blocked_senders` changes).
+    blocked_matcher: BlockedMatcher,
+    /// Pre-compiled rules (rebuilt only when `config.rules` changes).
+    compiled_rules: CompiledRules,
+    /// True if any enabled rule inspects message bodies.
+    has_body_rules: bool,
     ai: Ai,
 }
 
@@ -124,6 +137,8 @@ struct AiText {
     /// The model writing it, once Ollama has started.
     model: String,
     text: String,
+    /// Pre-tidied copy of `text` for rendering without per-frame allocations.
+    tidied: String,
     state: AiState,
 }
 
@@ -139,7 +154,18 @@ enum AiState {
 
 impl AiText {
     fn new(job: JobId) -> Self {
-        Self { job, model: String::new(), text: String::new(), state: AiState::Waiting }
+        Self {
+            job,
+            model: String::new(),
+            text: String::new(),
+            tidied: String::new(),
+            state: AiState::Waiting,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        self.tidied = ollama::tidy(&self.text);
     }
 
     fn active(&self) -> bool {
@@ -163,29 +189,37 @@ struct Inbox {
     messages: Vec<Message>,
     /// `verdicts[i]` is the rule verdict for `messages[i]`.
     verdicts: Vec<Verdict>,
+    /// Cached indices of visible (non-hidden) messages, updated on `messages_changed`.
+    visible: Vec<usize>,
+    /// O(1) lookup from `(account, uid)` to index in `messages`.
+    index: HashMap<MsgKey, usize>,
+    /// Cached count of distinct accounts represented in `messages`.
+    account_count: usize,
     /// The selected message.
     selected: Option<MsgKey>,
     /// The messages ticked for a bulk delete.
     checked: HashSet<MsgKey>,
     /// Number of messages in the INBOX on the server (single-account view only).
     total: usize,
+    /// Server UIDVALIDITY for the active single-account view.
+    uid_validity: Option<u32>,
     /// When the last refresh finished (wall clock for display, monotonic for auto-refresh).
     updated: Option<(DateTime<Local>, Instant)>,
 }
 
 impl Inbox {
-    /// Indices of the messages shown in the list (not hidden by a rule), newest first.
-    fn visible(&self) -> Vec<usize> {
-        (0..self.messages.len()).filter(|&i| !self.verdicts[i].hidden).collect()
+    /// Cached indices of the messages shown in the list (not hidden by a rule), newest first.
+    fn visible(&self) -> &[usize] {
+        &self.visible
     }
 
     fn find(&self, k: &MsgKey) -> Option<usize> {
-        self.messages.iter().position(|m| m.uid == k.1 && m.account == k.0)
+        self.index.get(k).copied()
     }
 
     /// Accounts that have messages loaded.
     fn account_count(&self) -> usize {
-        self.messages.iter().map(|m| m.account.as_str()).collect::<HashSet<_>>().len()
+        self.account_count
     }
 }
 
@@ -209,12 +243,10 @@ struct SearchResult {
 /// Progress of a long-running job that locks the UI (blocked-mail cleanup,
 /// deleting the whole account).
 struct Sweep {
+    job_id: CmdId,
     title: String,
     /// Footnote under the progress bar.
     note: String,
-    /// `Done` events still to come before the job's own (commands queued
-    /// ahead of it, plus itself). The worker runs commands in order.
-    done_left: usize,
     fraction: f32,
     text: String,
 }
@@ -235,6 +267,12 @@ struct BlockedDialog {
     input_error: Option<&'static str>,
     /// Sender waiting for the user to confirm blocking.
     confirm: Option<String>,
+    /// Cached filtered/sorted view of `config.blocked_senders`.
+    cached_query: String,
+    cached_revision: u64,
+    cached_emails: Vec<(usize, String)>,
+    cached_domains: Vec<(usize, String)>,
+    revision: u64,
 }
 
 /// Something the user asked for in the reading pane.
@@ -261,6 +299,9 @@ impl GatekeepApp {
         });
         let worker = worker::spawn(cc.egui_ctx.clone());
         let all_accounts = config.show_all_accounts;
+        let blocked_matcher = BlockedMatcher::new(&config.blocked_senders);
+        let compiled_rules = CompiledRules::compile(&config.rules);
+        let has_body_rules = config.rules.iter().any(|r| r.enabled && r.field == Field::Body && !r.pattern.trim().is_empty());
         worker.send(Command::Restore { prefer: config.last_account.clone() });
         Self {
             config,
@@ -273,7 +314,7 @@ impl GatekeepApp {
             toasts: config_err.into_iter().map(|m| Toast::error(m, None)).collect(),
             in_flight: 1,
             refresh_when_idle: false,
-            status: "Checking stored session…",
+            status: "Loading accounts…",
             sweep: None,
             wipe: None,
             delete: DeleteDialog::default(),
@@ -283,6 +324,12 @@ impl GatekeepApp {
             login_client_id: String::new(),
             all_accounts,
             inbox: Inbox::default(),
+            account_caches: HashMap::new(),
+            cache_writer: CacheWriter::spawn(),
+            body_requested: HashSet::new(),
+            blocked_matcher,
+            compiled_rules,
+            has_body_rules,
             ai: Ai {
                 handle: ollama::spawn(cc.egui_ctx.clone()),
                 last_job: 0,
@@ -328,28 +375,54 @@ impl GatekeepApp {
         }
     }
 
-    fn send(&mut self, cmd: Command, status: &'static str) {
+    fn send(&mut self, cmd: Command, status: &'static str) -> CmdId {
         self.in_flight += 1;
         self.status = status;
-        self.worker.send(cmd);
+        self.worker.send(cmd)
     }
 
-    /// Trash mail from blocked senders in every account, then fetch new INBOX mail
-    /// for the current view.
+    /// Fetch new INBOX mail for the current view, optionally sweeping blocked
+    /// senders in every account afterwards.
     fn refresh(&mut self) {
+        self.refresh_with_blocked(true);
+    }
+
+    fn refresh_with_blocked(&mut self, run_blocked: bool) {
         let blocked = self.config.blocked_senders.clone();
         if self.all_accounts {
-            let mut known: Vec<(String, Vec<u32>)> = Vec::new();
+            let mut by_acc: HashMap<&str, Vec<u32>> = HashMap::new();
             for m in &self.inbox.messages {
-                match known.iter_mut().find(|(a, _)| *a == m.account) {
-                    Some((_, uids)) => uids.push(m.uid),
-                    None => known.push((m.account.clone(), vec![m.uid])),
-                }
+                by_acc.entry(m.account.as_str()).or_default().push(m.uid);
             }
-            self.send(Command::SyncAll { known, page: ALL_ACCOUNTS_PAGE, blocked }, "Refreshing all accounts…");
+            let known: Vec<(String, Vec<u32>, Option<u32>)> = by_acc
+                .into_iter()
+                .map(|(acc, uids)| {
+                    let uv = self.account_caches.get(acc).and_then(|c| c.uid_validity);
+                    (acc.to_owned(), uids, uv)
+                })
+                .collect();
+            self.send(
+                Command::SyncAll {
+                    known,
+                    page: ALL_ACCOUNTS_PAGE,
+                    blocked,
+                    run_blocked,
+                },
+                "Refreshing all accounts…",
+            );
         } else {
             let known = self.inbox.messages.iter().map(|m| m.uid).collect();
-            self.send(Command::Sync { known, page: self.config.page_size, blocked }, "Refreshing…");
+            let uid_validity = self.inbox.uid_validity;
+            self.send(
+                Command::Sync {
+                    known,
+                    uid_validity,
+                    page: self.config.page_size,
+                    blocked,
+                    run_blocked,
+                },
+                "Refreshing…",
+            );
         }
     }
 
@@ -360,66 +433,259 @@ impl GatekeepApp {
         }
     }
 
-    fn apply_sync(&mut self, sync: InboxSync) {
-        let inbox = &mut self.inbox;
-        if sync.replace {
-            inbox.messages = sync.new;
-        } else {
-            inbox.messages.retain(|m| !sync.removed.contains(&m.uid));
-            for (uid, unread) in sync.unread {
-                if let Some(m) = inbox.messages.iter_mut().find(|m| m.uid == uid) {
-                    m.unread = unread;
+    /// Populate `self.inbox` immediately from in-memory/disk caches for the current view.
+    fn load_view_from_cache(&mut self) {
+        self.inbox = Inbox::default();
+        self.body_requested.clear();
+        if self.all_accounts {
+            let emails: Vec<String> = match &self.auth {
+                AuthState::SignedIn { accounts, .. } => accounts.iter().map(|a| a.email.clone()).collect(),
+                _ => Vec::new(),
+            };
+            for email in emails {
+                if let Some(cached) = self.account_caches.get(&email) {
+                    let mut msgs = cached.messages.clone();
+                    msgs.truncate(ALL_ACCOUNTS_PAGE as usize);
+                    self.inbox.messages.extend(msgs);
                 }
             }
-            inbox.messages.extend(sync.new);
+        } else if let Some(active) = self.active_email().map(str::to_owned)
+            && let Some(cached) = self.account_caches.get(&active)
+        {
+            self.inbox.messages = cached.messages.clone();
+            self.inbox.total = cached.total;
+            self.inbox.uid_validity = cached.uid_validity;
         }
-        inbox.total = sync.total;
-        inbox.updated = Some((Local::now(), Instant::now()));
         self.messages_changed();
+        self.schedule_prefetch_visible();
+    }
+
+    /// Merge an [`InboxSync`] into `account`'s cache and persist it asynchronously.
+    fn update_account_cache_from_sync(&mut self, account: &str, sync: &InboxSync) {
+        let entry = self
+            .account_caches
+            .entry(account.to_owned())
+            .or_insert_with(|| AccountCache::new(account.to_owned(), sync.uid_validity, sync.total, Vec::new()));
+
+        // Preserve any already-fetched bodies when a sync replaces the list.
+        let mut preserved_bodies: HashMap<u32, (String, String)> = HashMap::new();
+        if sync.replace {
+            for m in &entry.messages {
+                if m.body_loaded {
+                    preserved_bodies.insert(m.uid, (m.body.clone(), m.snippet.clone()));
+                }
+            }
+            entry.messages = sync.new.clone();
+            for m in &mut entry.messages {
+                if let Some((body, snippet)) = preserved_bodies.remove(&m.uid) {
+                    m.body = body;
+                    m.snippet = snippet;
+                    m.body_loaded = true;
+                }
+            }
+        } else {
+            let removed: HashSet<u32> = sync.removed.iter().copied().collect();
+            entry.messages.retain(|m| !removed.contains(&m.uid));
+            if !sync.unread.is_empty() {
+                let unread_map: HashMap<u32, bool> = sync.unread.iter().copied().collect();
+                for m in &mut entry.messages {
+                    if let Some(&u) = unread_map.get(&m.uid) {
+                        m.unread = u;
+                    }
+                }
+            }
+            entry.messages.extend(sync.new.iter().cloned());
+        }
+        entry.messages.sort_by_key(|m| std::cmp::Reverse(m.date));
+        entry.messages.dedup_by(|a, b| a.uid == b.uid);
+        entry.total = sync.total;
+        entry.uid_validity = sync.uid_validity;
+
+        let snapshot = AccountCache::new(
+            account.to_owned(),
+            entry.uid_validity,
+            entry.total,
+            entry.messages.clone(),
+        );
+        self.cache_writer.save(snapshot);
+    }
+
+    /// Persist the current in-memory cache for `account` asynchronously.
+    fn persist_account_cache(&self, account: &str) {
+        if let Some(entry) = self.account_caches.get(account) {
+            let snapshot = AccountCache::new(
+                account.to_owned(),
+                entry.uid_validity,
+                entry.total,
+                entry.messages.clone(),
+            );
+            self.cache_writer.save(snapshot);
+        }
+    }
+
+    /// Queue low-priority background body fetches for unloaded messages in an account.
+    fn schedule_prefetch_for(&self, account: &str, messages: &[Message]) {
+        let targets: Vec<BodyTarget> = messages
+            .iter()
+            .filter(|m| !m.body_loaded && m.account == account)
+            .map(|m| (m.uid, m.body_part.clone(), m.size))
+            .collect();
+        if !targets.is_empty() {
+            self.worker.send_untracked(Command::PrefetchBodies {
+                account: account.to_owned(),
+                targets,
+            });
+        }
+    }
+
+    /// Queue low-priority background body fetches for any unloaded messages currently shown.
+    fn schedule_prefetch_visible(&self) {
+        let mut by_acc: HashMap<&str, Vec<BodyTarget>> = HashMap::new();
+        for m in &self.inbox.messages {
+            if !m.body_loaded {
+                by_acc
+                    .entry(m.account.as_str())
+                    .or_default()
+                    .push((m.uid, m.body_part.clone(), m.size));
+            }
+        }
+        for (account, targets) in by_acc {
+            self.worker.send_untracked(Command::PrefetchBodies {
+                account: account.to_owned(),
+                targets,
+            });
+        }
+    }
+
+    /// Immediately fetch the body of the selected message if it hasn't loaded yet.
+    fn ensure_selected_body(&mut self) {
+        let Some(k) = self.inbox.selected.clone() else { return };
+        let Some(i) = self.inbox.find(&k) else { return };
+        let msg = &self.inbox.messages[i];
+        if msg.body_loaded || self.body_requested.contains(&k) {
+            return;
+        }
+        self.body_requested.insert(k);
+        self.worker.send_untracked(Command::FetchBodyNow {
+            account: msg.account.clone(),
+            targets: vec![(msg.uid, msg.body_part.clone(), msg.size)],
+        });
+    }
+
+    fn apply_sync(&mut self, account: &str, sync: InboxSync) {
+        self.update_account_cache_from_sync(account, &sync);
+        let shown = !self.all_accounts && self.active_email() == Some(account);
+        if shown {
+            if let Some(cached) = self.account_caches.get(account) {
+                self.inbox.messages = cached.messages.clone();
+                self.inbox.total = cached.total;
+                self.inbox.uid_validity = cached.uid_validity;
+            }
+            self.inbox.updated = Some((Local::now(), Instant::now()));
+            self.messages_changed();
+            self.ensure_selected_body();
+            self.schedule_prefetch_for(account, &self.inbox.messages);
+        }
     }
 
     /// Merge one account's part of the combined view, keeping its newest
     /// [`ALL_ACCOUNTS_PAGE`] messages.
     fn apply_sync_all(&mut self, account: &str, sync: InboxSync) {
-        let inbox = &mut self.inbox;
-        if sync.replace {
-            inbox.messages.retain(|m| m.account != account);
-        } else {
-            inbox.messages.retain(|m| m.account != account || !sync.removed.contains(&m.uid));
-            for (uid, unread) in sync.unread {
-                if let Some(m) = inbox.messages.iter_mut().find(|m| m.account == account && m.uid == uid) {
-                    m.unread = unread;
+        self.update_account_cache_from_sync(account, &sync);
+        if !self.all_accounts {
+            return;
+        }
+        self.inbox.messages.retain(|m| m.account != account);
+        if let Some(cached) = self.account_caches.get(account) {
+            let mut msgs = cached.messages.clone();
+            msgs.truncate(ALL_ACCOUNTS_PAGE as usize);
+            self.inbox.messages.extend(msgs);
+        }
+        self.inbox.updated = Some((Local::now(), Instant::now()));
+        self.messages_changed();
+        self.ensure_selected_body();
+        self.schedule_prefetch_for(account, &self.inbox.messages);
+    }
+
+    fn apply_bodies_loaded(&mut self, account: &str, bodies: Vec<(u32, String, String)>) {
+        if bodies.is_empty() {
+            return;
+        }
+        let mut by_uid: HashMap<u32, (String, String)> = HashMap::with_capacity(bodies.len());
+        for (uid, body, snippet) in bodies {
+            self.body_requested.remove(&(account.to_owned(), uid));
+            by_uid.insert(uid, (body, snippet));
+        }
+
+        // Update the account cache and schedule an async coalesced disk save.
+        if let Some(cached) = self.account_caches.get_mut(account) {
+            let mut changed = false;
+            for m in &mut cached.messages {
+                if let Some((body, snippet)) = by_uid.get(&m.uid) {
+                    m.body = body.clone();
+                    m.snippet = snippet.clone();
+                    m.body_loaded = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.persist_account_cache(account);
+            }
+        }
+
+        // Update currently visible inbox messages in O(K) using the index map.
+        let mut need_verdict_refresh = false;
+        for (uid, (body, snippet)) in by_uid {
+            let k = (account.to_owned(), uid);
+            if let Some(i) = self.inbox.find(&k) {
+                let m = &mut self.inbox.messages[i];
+                m.body = body;
+                m.snippet = snippet;
+                m.body_loaded = true;
+                if self.has_body_rules {
+                    self.inbox.verdicts[i] = self.compiled_rules.evaluate(m);
+                    need_verdict_refresh = true;
                 }
             }
         }
-        inbox.messages.extend(sync.new);
-        // New mail pushes the oldest out. UIDs grow with arrival, so the lowest go.
-        let mut uids: Vec<u32> = inbox.messages.iter().filter(|m| m.account == account).map(|m| m.uid).collect();
-        if uids.len() > ALL_ACCOUNTS_PAGE as usize {
-            uids.sort_unstable_by(|a, b| b.cmp(a));
-            let cutoff = uids[ALL_ACCOUNTS_PAGE as usize - 1];
-            inbox.messages.retain(|m| m.account != account || m.uid >= cutoff);
+        if need_verdict_refresh {
+            self.inbox.visible = (0..self.inbox.messages.len())
+                .filter(|&i| !self.inbox.verdicts[i].hidden)
+                .collect();
         }
-        inbox.updated = Some((Local::now(), Instant::now()));
-        self.messages_changed();
     }
 
-    /// Re-sort, re-run the rules, and drop a selection that no longer exists.
+    /// Re-sort, re-run the rules, rebuild cached indices, and drop a selection that no longer exists.
     fn messages_changed(&mut self) {
         let inbox = &mut self.inbox;
         inbox.messages.sort_by_key(|m| std::cmp::Reverse(m.date));
         inbox.messages.dedup_by(|a, b| a.uid == b.uid && a.account == b.account);
-        inbox.verdicts = inbox.messages.iter().map(|m| rules::evaluate(&self.config.rules, m)).collect();
+        inbox.verdicts = inbox
+            .messages
+            .iter()
+            .map(|m| self.compiled_rules.evaluate(m))
+            .collect();
+        inbox.visible = (0..inbox.messages.len())
+            .filter(|&i| !inbox.verdicts[i].hidden)
+            .collect();
+        inbox.index.clear();
+        inbox.index.reserve(inbox.messages.len());
+        let mut accounts: HashSet<&str> = HashSet::new();
+        for (i, m) in inbox.messages.iter().enumerate() {
+            inbox.index.insert((m.account.clone(), m.uid), i);
+            accounts.insert(m.account.as_str());
+        }
+        inbox.account_count = accounts.len();
+
         if let Some(sel) = &inbox.selected
-            && inbox.find(sel).is_none()
+            && !inbox.index.contains_key(sel)
         {
             inbox.selected = None;
         }
-        let present: HashSet<MsgKey> = inbox.messages.iter().map(key).collect();
-        inbox.checked.retain(|k| present.contains(k));
+        inbox.checked.retain(|k| inbox.index.contains_key(k));
         let ai = &mut self.ai;
         ai.summaries.retain(|k, t| {
-            let keep = present.contains(k);
+            let keep = inbox.index.contains_key(k);
             if !keep && t.active() {
                 ai.handle.stop(t.job);
             }
@@ -513,7 +779,7 @@ impl GatekeepApp {
                     if let Some(t) = self.ai.text_mut(job)
                         && t.state == AiState::Writing
                     {
-                        t.text.push_str(&text);
+                        t.push_chunk(&text);
                     }
                 }
                 AiEvent::Finished { job, error } => {
@@ -532,8 +798,8 @@ impl GatekeepApp {
 
     /// Move one INBOX message to Trash and select the next one in the view.
     fn trash_message(&mut self, k: MsgKey) {
-        let visible = self.inbox.visible();
         if self.inbox.selected.as_ref() == Some(&k) {
+            let visible = self.inbox.visible();
             let pos = visible.iter().position(|&i| key(&self.inbox.messages[i]) == k);
             self.inbox.selected = pos
                 .and_then(|p| visible.get(p + 1).or_else(|| p.checked_sub(1).and_then(|q| visible.get(q))))
@@ -545,23 +811,26 @@ impl GatekeepApp {
             self.inbox.total = self.inbox.total.saturating_sub(1);
             self.messages_changed();
         }
+        if let Some(cached) = self.account_caches.get_mut(&k.0) {
+            let before = cached.messages.len();
+            cached.messages.retain(|m| m.uid != k.1);
+            cached.total = cached.total.saturating_sub(before - cached.messages.len());
+            self.persist_account_cache(&k.0);
+        }
+        self.ensure_selected_body();
         let (account, uid) = k;
         self.send(Command::TrashMessages { account, uids: vec![uid] }, "Moving to Trash…");
     }
 
     /// Queue a command that locks the UI behind a progress window until it finishes.
     fn start_sweep(&mut self, cmd: Command, status: &'static str, title: &str, note: String) {
-        self.send(cmd, status);
-        let ahead = self.in_flight - 1;
+        let job_id = self.send(cmd, status);
         self.sweep = Some(Sweep {
+            job_id,
             title: title.to_owned(),
             note,
-            done_left: self.in_flight,
             fraction: 0.0,
-            text: match ahead {
-                0 => "Starting…".into(),
-                n => format!("Waiting for {n} earlier task{} to finish…", if n == 1 { "" } else { "s" }),
-            },
+            text: "Starting…".into(),
         });
     }
 
@@ -585,7 +854,51 @@ impl GatekeepApp {
         }
         for (account, mut uids) in by_account {
             uids.sort_unstable();
+            if let Some(cached) = self.account_caches.get_mut(&account) {
+                let uid_set: HashSet<u32> = uids.iter().copied().collect();
+                let before = cached.messages.len();
+                cached.messages.retain(|m| !uid_set.contains(&m.uid));
+                cached.total = cached.total.saturating_sub(before - cached.messages.len());
+                self.persist_account_cache(&account);
+            }
             self.send(Command::TrashMessages { account, uids }, "Moving to Trash…");
+        }
+    }
+
+    /// Rebuild cached blocked-sender matcher and bump dialog revision.
+    fn blocked_senders_changed(&mut self) {
+        self.blocked_matcher = BlockedMatcher::new(&self.config.blocked_senders);
+        self.blocked.revision = self.blocked.revision.wrapping_add(1);
+    }
+
+    /// Optimistically remove messages matching a sender from the inbox and caches.
+    fn remove_sender_locally(&mut self, account: Option<&str>, matcher: &BlockedMatcher) {
+        let matches = |m: &Message| {
+            account.is_none_or(|a| m.account == a)
+                && m.from.as_ref().is_some_and(|f| matcher.is_blocked(&f.email))
+        };
+        let before = self.inbox.messages.len();
+        self.inbox.messages.retain(|m| !matches(m));
+        let removed = before - self.inbox.messages.len();
+        if removed > 0 {
+            self.inbox.total = self.inbox.total.saturating_sub(removed);
+            self.messages_changed();
+            self.ensure_selected_body();
+        }
+        let target_accounts: Vec<String> = match account {
+            Some(a) => vec![a.to_owned()],
+            None => self.account_caches.keys().cloned().collect(),
+        };
+        for acc in target_accounts {
+            if let Some(cached) = self.account_caches.get_mut(&acc) {
+                let before = cached.messages.len();
+                cached.messages.retain(|m| !m.from.as_ref().is_some_and(|f| matcher.is_blocked(&f.email)));
+                let diff = before - cached.messages.len();
+                if diff > 0 {
+                    cached.total = cached.total.saturating_sub(diff);
+                    self.persist_account_cache(&acc);
+                }
+            }
         }
     }
 
@@ -615,14 +928,16 @@ impl GatekeepApp {
                 }
                 if *active != email {
                     *active = email.clone();
-                    self.worker.send(Command::Activate(email.clone()));
+                    self.worker.send_untracked(Command::Activate(email.clone()));
                 }
                 self.remember_account(&email);
                 self.set_all_accounts(false);
             }
         }
-        self.inbox = Inbox::default();
-        self.refresh();
+        // Instantly display cached mail, then run a lightweight incremental sync
+        // without triggering a cross-account blocked sweep on every switch.
+        self.load_view_from_cache();
+        self.refresh_with_blocked(false);
     }
 
     fn set_all_accounts(&mut self, on: bool) {
@@ -668,26 +983,29 @@ impl GatekeepApp {
                         AuthState::SignedIn { accounts: old, .. } => *old != accounts,
                         _ => true,
                     };
+                    // Populate disk cache for any newly loaded accounts (instant startup!).
+                    for a in &accounts {
+                        if !self.account_caches.contains_key(&a.email)
+                            && let Some(cached) = cache::load_account(&a.email)
+                        {
+                            self.account_caches.insert(a.email.clone(), cached);
+                        }
+                    }
+                    self.account_caches
+                        .retain(|email, _| accounts.iter().any(|a| &a.email == email));
+
                     // The combined view only makes sense with two or more accounts.
                     let left_all = self.all_accounts && accounts.len() < 2;
                     if left_all {
                         self.set_all_accounts(false);
-                        self.inbox = Inbox::default();
-                    }
-                    if self.all_accounts {
-                        // Drop mail from accounts that were removed; fetch newly added ones.
-                        self.inbox.messages.retain(|m| accounts.iter().any(|a| a.email == m.account));
-                        self.messages_changed();
                     }
                     let refresh = if self.all_accounts { accounts_changed } else { changed || left_all };
                     self.auth = AuthState::SignedIn { accounts, active: active.clone(), store };
                     if changed {
                         self.remember_account(&active);
-                        if !self.all_accounts {
-                            self.inbox = Inbox::default();
-                        }
                     }
                     if refresh {
+                        self.load_view_from_cache();
                         self.refresh();
                     }
                 }
@@ -696,6 +1014,8 @@ impl GatekeepApp {
                     self.signing_in = false;
                     self.adding_account = false;
                     self.inbox = Inbox::default();
+                    self.account_caches.clear();
+                    self.body_requested.clear();
                 }
                 Event::DeviceCode { user_code, verification_uri } => {
                     self.device_code = Some((user_code, verification_uri));
@@ -710,23 +1030,29 @@ impl GatekeepApp {
                     self.device_code = None;
                 }
                 Event::Synced { account, sync } => {
-                    let shown = !self.all_accounts && self.active_email() == Some(account.as_str());
-                    if shown {
-                        self.apply_sync(sync);
-                    }
+                    self.apply_sync(&account, sync);
                 }
                 Event::SyncedAll { account, sync } => {
-                    if self.all_accounts {
-                        self.apply_sync_all(&account, sync);
-                    }
+                    self.apply_sync_all(&account, sync);
                 }
                 Event::Older { account, messages, total } => {
+                    if let Some(cached) = self.account_caches.get_mut(&account) {
+                        cached.messages.extend(messages.iter().cloned());
+                        cached.messages.sort_by_key(|m| std::cmp::Reverse(m.date));
+                        cached.messages.dedup_by(|a, b| a.uid == b.uid);
+                        cached.total = total;
+                        self.persist_account_cache(&account);
+                    }
                     let shown = !self.all_accounts && self.active_email() == Some(account.as_str());
                     if shown {
                         self.inbox.messages.extend(messages);
                         self.inbox.total = total;
                         self.messages_changed();
+                        self.schedule_prefetch_for(&account, &self.inbox.messages);
                     }
+                }
+                Event::BodiesLoaded { account, bodies } => {
+                    self.apply_bodies_loaded(&account, bodies);
                 }
                 Event::SearchResult { search, count, sample } => {
                     self.delete.result = Some(SearchResult { search, count, sample });
@@ -744,22 +1070,23 @@ impl GatekeepApp {
                         self.refresh_when_idle = true;
                     }
                 }
-                Event::Progress { fraction, text } => {
-                    if let Some(sweep) = &mut self.sweep {
+                Event::Progress { id, fraction, text } => {
+                    if let Some(sweep) = &mut self.sweep
+                        && sweep.job_id == id
+                    {
                         sweep.fraction = fraction;
                         sweep.text = text;
                     }
                 }
-                Event::Done => {
+                Event::Done { id } => {
                     self.in_flight = self.in_flight.saturating_sub(1);
-                    if let Some(sweep) = &mut self.sweep {
-                        sweep.done_left = sweep.done_left.saturating_sub(1);
-                        if sweep.done_left == 0 {
-                            self.sweep = None;
-                        }
+                    if let Some(sweep) = &self.sweep
+                        && sweep.job_id == id
+                    {
+                        self.sweep = None;
                     }
                     if self.in_flight == 0 && std::mem::take(&mut self.refresh_when_idle) {
-                        self.refresh();
+                        self.refresh_with_blocked(false);
                     }
                 }
                 Event::Error { message, details, signed_out } => {
@@ -838,7 +1165,8 @@ impl GatekeepApp {
                         .on_disabled_hover_text("Choose one account to sign it out")
                         .clicked()
                     {
-                        self.worker.send(Command::SignOut(active.clone()));
+                        self.cache_writer.remove(active.clone());
+                        self.worker.send_untracked(Command::SignOut(active.clone()));
                     }
                 }
             }
@@ -1100,7 +1428,7 @@ impl GatekeepApp {
             Ok(account) => {
                 self.clear_errors();
                 self.signing_in = true;
-                self.worker.send(Command::SignIn(account));
+                self.worker.send_untracked(Command::SignIn(account));
             }
             Err(e) => self.push_error(e.to_string()),
         }
@@ -1210,7 +1538,8 @@ impl GatekeepApp {
         });
     }
 
-    fn message_list(&mut self, ui: &mut egui::Ui, visible: &[usize]) {
+    fn message_list(&mut self, ui: &mut egui::Ui, today: NaiveDate) {
+        let visible_len = self.inbox.visible.len();
         egui::Panel::bottom("list_footer")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)))
             .show(ui, |ui| {
@@ -1230,15 +1559,15 @@ impl GatekeepApp {
                             self.load_older();
                         }
                     }
-                    if !visible.is_empty() && ui.small_button("Select all shown").clicked() {
-                        for &i in visible {
+                    if visible_len > 0 && ui.small_button("Select all shown").clicked() {
+                        for &i in &self.inbox.visible {
                             let k = key(&self.inbox.messages[i]);
                             self.inbox.checked.insert(k);
                         }
                     }
                 });
             });
-        if visible.is_empty() {
+        if visible_len == 0 {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
                 if self.busy() && self.inbox.messages.is_empty() {
@@ -1265,18 +1594,24 @@ impl GatekeepApp {
             return;
         }
         let mut scroll_to = None;
+        let mut selection_changed = false;
         if step != 0 && !typing {
-            let pos = self
-                .inbox
-                .selected
-                .as_ref()
-                .and_then(|sel| visible.iter().position(|&i| key(&self.inbox.messages[i]) == *sel));
+            let pos = self.inbox.selected.as_ref().and_then(|sel| {
+                self.inbox
+                    .visible
+                    .iter()
+                    .position(|&i| {
+                        let m = &self.inbox.messages[i];
+                        m.uid == sel.1 && m.account == sel.0
+                    })
+            });
             let next = match pos {
-                Some(p) => (p as i32 + step).clamp(0, visible.len() as i32 - 1) as usize,
+                Some(p) => (p as i32 + step).clamp(0, visible_len as i32 - 1) as usize,
                 None => 0,
             };
-            self.inbox.selected = Some(key(&self.inbox.messages[visible[next]]));
+            self.inbox.selected = Some(key(&self.inbox.messages[self.inbox.visible[next]]));
             scroll_to = Some(next);
+            selection_changed = true;
         }
 
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
@@ -1292,26 +1627,36 @@ impl GatekeepApp {
                 area = area.vertical_scroll_offset(row_top + ROW_HEIGHT - view_h);
             }
         }
+        let show_account = self.all_accounts;
         area.id_salt("message_list_scroll")
-            .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, rows| {
+            .show_rows(ui, ROW_HEIGHT, visible_len, |ui, rows| {
                 for row in rows {
-                    let i = visible[row];
+                    let i = self.inbox.visible[row];
                     let msg = &self.inbox.messages[i];
-                    let k = key(msg);
-                    let selected = self.inbox.selected.as_ref() == Some(&k);
-                    let was_checked = self.inbox.checked.contains(&k);
+                    let selected = self
+                        .inbox
+                        .selected
+                        .as_ref()
+                        .is_some_and(|sel| sel.1 == msg.uid && sel.0 == msg.account);
+                    let was_checked =
+                        !self.inbox.checked.is_empty() && self.inbox.checked.contains(&key(msg));
                     let mut checked = was_checked;
-                    let show_account = self.all_accounts;
-                    if message_row(ui, msg, &self.inbox.verdicts[i], selected, &mut checked, show_account).clicked() {
-                        self.inbox.selected = Some(k.clone());
+                    if message_row(ui, msg, &self.inbox.verdicts[i], selected, &mut checked, show_account, today)
+                        .clicked()
+                    {
+                        self.inbox.selected = Some(key(msg));
+                        selection_changed = true;
                     }
                     if checked && !was_checked {
-                        self.inbox.checked.insert(k);
+                        self.inbox.checked.insert(key(msg));
                     } else if !checked && was_checked {
-                        self.inbox.checked.remove(&k);
+                        self.inbox.checked.remove(&key(msg));
                     }
                 }
             });
+        if selection_changed {
+            self.ensure_selected_body();
+        }
     }
 
     fn reading_pane(&self, ui: &mut egui::Ui) -> Option<PaneAction> {
@@ -1339,7 +1684,12 @@ impl GatekeepApp {
             }
             let summary = self.ai.summaries.get(&key(msg));
             let label = if summary.is_some() { "✨ Summarize again" } else { "✨ Summarize" };
-            if ui.button(label).on_hover_text("Ask Ollama for a short summary of this email").clicked() {
+            if ui
+                .add_enabled(msg.body_loaded, egui::Button::new(label))
+                .on_hover_text("Ask Ollama for a short summary of this email")
+                .on_disabled_hover_text("Waiting for message body to load…")
+                .clicked()
+            {
                 action = Some(PaneAction::Summarize(key(msg)));
             }
             if let Some(from) = &msg.from {
@@ -1357,7 +1707,7 @@ impl GatekeepApp {
                 {
                     action = Some(PaneAction::ReviewFrom(account.to_owned(), from.email.clone()));
                 }
-                let blocked_by = filter::blocked_by(&self.config.blocked_senders, &from.email);
+                let blocked_by = self.blocked_matcher.blocked_by(&from.email);
                 if ui
                     .add_enabled(blocked_by.is_none(), egui::Button::new("⛔ Block sender"))
                     .on_hover_text("Move all existing and future mail from this sender to Trash, in every account")
@@ -1368,8 +1718,7 @@ impl GatekeepApp {
                 }
                 if let Some(domain) = filter::domain_of(&from.email) {
                     // A blocked parent domain already covers this one.
-                    let domain_blocked = filter::blocked_by(&self.config.blocked_senders, &format!("x@{domain}"))
-                        .filter(|b| !b.contains('@'));
+                    let domain_blocked = self.blocked_matcher.domain_blocked_by(&domain);
                     if ui
                         .add_enabled(domain_blocked.is_none(), egui::Button::new("⛔ Block domain"))
                         .on_hover_text(format!(
@@ -1466,7 +1815,7 @@ impl GatekeepApp {
                                         action = Some(PaneAction::StopAi(t.job));
                                     }
                                 } else if !t.text.is_empty() && ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(ollama::tidy(&t.text));
+                                    ui.ctx().copy_text(t.tidied.clone());
                                 }
                             });
                         });
@@ -1477,7 +1826,12 @@ impl GatekeepApp {
                     });
                     ui.add_space(10.0);
                 }
-                if msg.body.trim().is_empty() {
+                if !msg.body_loaded {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Loading message…");
+                    });
+                } else if msg.body.trim().is_empty() {
                     ui.weak(format!(
                         "No text body was downloaded. Messages over 1 MB (usually large attachments) are listed from their headers only; open it in {} to read it.",
                         provider.name()
@@ -1569,9 +1923,10 @@ impl GatekeepApp {
                         let s = if r.count == 1 { "" } else { "s" };
                         ui.strong(format!("{} email{s} match.", r.count));
                         if !r.sample.is_empty() {
+                            let today = Local::now().date_naive();
                             ui.weak("Most recent:");
                             for m in &r.sample {
-                                let date = m.date.map(short_date).unwrap_or_default();
+                                let date = m.date.map(|d| short_date(d, today)).unwrap_or_default();
                                 let from = m.from.as_ref().map_or("?", |a| a.short());
                                 let subject = if m.subject.is_empty() { "(no subject)" } else { &m.subject };
                                 ui.add(egui::Label::new(format!("{date}  {from} — {subject}")).truncate());
@@ -1630,17 +1985,25 @@ impl GatekeepApp {
                     );
                     ui.add_space(4.0);
                     let needle = self.blocked.search.trim().to_lowercase();
-                    // Keep the real index so "✕" removes the right entry while sorting and filtering.
-                    let mut entries: Vec<(usize, &String)> = self
-                        .config
-                        .blocked_senders
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| needle.is_empty() || s.to_lowercase().contains(&needle))
-                        .collect();
-                    entries.sort_by_key(|(_, s)| s.to_lowercase());
-                    let (emails, domains): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(_, s)| s.contains('@'));
-                    if emails.is_empty() && domains.is_empty() {
+                    // Recompute filtered/sorted lists only when the search text or block list changes.
+                    if self.blocked.cached_query != needle || self.blocked.cached_revision != self.blocked.revision {
+                        let mut entries: Vec<(usize, String)> = self
+                            .config
+                            .blocked_senders
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| needle.is_empty() || s.to_lowercase().contains(&needle))
+                            .map(|(i, s)| (i, s.clone()))
+                            .collect();
+                        entries.sort_by_key(|(_, s)| s.to_lowercase());
+                        let (emails, domains): (Vec<_>, Vec<_>) =
+                            entries.into_iter().partition(|(_, s)| s.contains('@'));
+                        self.blocked.cached_emails = emails;
+                        self.blocked.cached_domains = domains;
+                        self.blocked.cached_query = needle;
+                        self.blocked.cached_revision = self.blocked.revision;
+                    }
+                    if self.blocked.cached_emails.is_empty() && self.blocked.cached_domains.is_empty() {
                         ui.weak("No blocked senders match your search.");
                     } else {
                         // Capped height so a long list scrolls inside the window.
@@ -1648,15 +2011,18 @@ impl GatekeepApp {
                             .max_height(260.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                for (title, list) in [("Email addresses", &emails), ("Domains", &domains)] {
+                                for (title, list) in [
+                                    ("Email addresses", &self.blocked.cached_emails),
+                                    ("Domains", &self.blocked.cached_domains),
+                                ] {
                                     if list.is_empty() {
                                         continue;
                                     }
                                     ui.strong(format!("{title} ({})", list.len()));
-                                    for &(i, sender) in list {
+                                    for (i, sender) in list {
                                         ui.horizontal(|ui| {
                                             if ui.small_button("✕").on_hover_text("Unblock").clicked() {
-                                                remove = Some(i);
+                                                remove = Some(*i);
                                             }
                                             ui.label(sender);
                                         });
@@ -1688,6 +2054,7 @@ impl GatekeepApp {
         self.blocked.open = open;
         if let Some(i) = remove {
             self.config.blocked_senders.remove(i);
+            self.blocked_senders_changed();
             self.save_config();
         }
         if let Some(s) = add {
@@ -1707,7 +2074,17 @@ impl GatekeepApp {
         };
         let mut open = true;
         let (mut rewrite, mut stop, mut settings) = (false, false, false);
-        let listed_now: Vec<MsgKey> = self.inbox.visible().iter().map(|&i| key(&self.inbox.messages[i])).collect();
+        let listed_count = self.inbox.visible.len();
+        let list_changed = listed_count != report.keys.len()
+            || self
+                .inbox
+                .visible
+                .iter()
+                .zip(report.keys.iter())
+                .any(|(&i, k)| {
+                    let m = &self.inbox.messages[i];
+                    m.uid != k.1 || m.account != k.0
+                });
         egui::Window::new("✨ Inbox report")
             .open(&mut open)
             .collapsible(false)
@@ -1733,14 +2110,14 @@ impl GatekeepApp {
                         stop = ui.button("Stop").clicked();
                     } else {
                         rewrite = ui
-                            .button(format!("⟳ Write again ({} listed)", listed_now.len()))
+                            .button(format!("⟳ Write again ({listed_count} listed)"))
                             .on_hover_text("Write a new report on the emails listed now")
                             .clicked();
                         if !report.ai.text.is_empty() && ui.button("Copy").clicked() {
-                            ui.ctx().copy_text(ollama::tidy(&report.ai.text));
+                            ui.ctx().copy_text(report.ai.tidied.clone());
                         }
                     }
-                    if listed_now != report.keys {
+                    if list_changed {
                         ui.weak("The list has changed since.");
                     }
                 });
@@ -1948,11 +2325,15 @@ impl GatekeepApp {
             Some(true) => {
                 self.blocked.confirm = None;
                 if !self.config.blocked_senders.iter().any(|b| b.eq_ignore_ascii_case(&sender)) {
-                    self.config.blocked_senders.push(sender);
+                    self.config.blocked_senders.push(sender.clone());
+                    self.blocked_senders_changed();
                     self.save_config();
                 }
-                // The worker runs commands in order, so this runs after anything pending.
-                self.refresh();
+                // Optimistically remove matching mail right away, then trash just this
+                // newly blocked sender across every account in parallel.
+                let matcher = BlockedMatcher::new(std::slice::from_ref(&sender));
+                self.remove_sender_locally(None, &matcher);
+                self.send(Command::TrashBlockedSender { sender }, "Blocking sender…");
             }
             Some(false) => self.blocked.confirm = None,
             None => {}
@@ -1960,17 +2341,17 @@ impl GatekeepApp {
     }
 
     fn inbox_ui(&mut self, ui: &mut egui::Ui) {
+        let today = Local::now().date_naive();
         egui::Panel::top("inbox_toolbar")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)))
             .show(ui, |ui| self.inbox_toolbar(ui));
-        let visible = self.inbox.visible();
         let list_bg = ui.visuals().extreme_bg_color;
         egui::Panel::left("message_list")
             .resizable(true)
             .default_size(420.0)
             .size_range(260.0..=800.0)
             .frame(egui::Frame::new().fill(list_bg).inner_margin(egui::Margin::symmetric(6, 6)))
-            .show(ui, |ui| self.message_list(ui, &visible));
+            .show(ui, |ui| self.message_list(ui, today));
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 12)))
             .show(ui, |ui| self.reading_pane(ui))
@@ -1978,6 +2359,8 @@ impl GatekeepApp {
         match action {
             Some(PaneAction::Trash(k)) => self.trash_message(k),
             Some(PaneAction::DeleteFrom(account, email)) => {
+                let matcher = BlockedMatcher::new(std::slice::from_ref(&email));
+                self.remove_sender_locally(Some(&account), &matcher);
                 let filter = DeleteFilter { from: email, ..Default::default() };
                 if let Some(search) = filter.search(self.provider_of(&account)) {
                     self.send(Command::TrashMatching { account, search }, "Moving to Trash…");
@@ -2013,6 +2396,7 @@ fn message_row(
     selected: bool,
     checked: &mut bool,
     show_account: bool,
+    today: NaiveDate,
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
@@ -2058,7 +2442,7 @@ fn message_row(
             // Leave the right edge free for the checkbox.
             ui.set_max_width(ui.available_width() - CHECK_WIDTH);
             ui.horizontal(|ui| {
-                let date = msg.date.map(short_date).unwrap_or_default();
+                let date = msg.date.map(|d| short_date(d, today)).unwrap_or_default();
                 // Date (and in the combined view, the account) on the right; the sender gets the rest.
                 let right_to_left = egui::Layout::right_to_left(egui::Align::Center);
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 18.0), right_to_left, |ui| {
@@ -2090,11 +2474,10 @@ fn message_row(
 }
 
 /// Time for today's mail, month and day for this year, full date otherwise.
-fn short_date(d: DateTime<Local>) -> String {
-    let now = Local::now();
-    if d.date_naive() == now.date_naive() {
+fn short_date(d: DateTime<Local>, today: NaiveDate) -> String {
+    if d.date_naive() == today {
         d.format("%H:%M").to_string()
-    } else if d.year() == now.year() {
+    } else if d.year() == today.year() {
         d.format("%b %e").to_string()
     } else {
         d.format("%Y-%m-%d").to_string()
@@ -2103,8 +2486,8 @@ fn short_date(d: DateTime<Local>) -> String {
 
 /// A summary or report as it streams in. True if "Ollama settings…" was clicked.
 fn ai_text_ui(ui: &mut egui::Ui, t: &AiText) -> bool {
-    if !t.text.is_empty() {
-        ui.add(egui::Label::new(ollama::tidy(&t.text)).wrap().selectable(true));
+    if !t.tidied.is_empty() {
+        ui.add(egui::Label::new(&t.tidied).wrap().selectable(true));
     }
     match &t.state {
         AiState::Waiting => {

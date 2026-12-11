@@ -1,29 +1,48 @@
-//! Background thread that does all credential and network work.
+//! Background worker with persistent IMAP connection pooling and per-account parallelism.
 //!
 //! The UI sends [`Command`]s and receives [`Event`]s over channels, so the UI
 //! thread never blocks on I/O.
 //!
-//! Several accounts (Gmail and Outlook, mixed) can be signed in at once. One of
-//! them is *active*: [`Command::Sync`] and [`Command::LoadOlder`] act on it.
-//! [`Command::SyncAll`] syncs every account's INBOX for the combined view.
-//! Commands that delete name their account explicitly, so they can't hit the
-//! wrong one if the view changed while they waited in the queue.
-//! Blocked senders are trashed in every signed-in account on each sync.
+//! Key performance properties:
+//! - Startup [`Command::Restore`] loads stored accounts locally and announces
+//!   them immediately without blocking on IMAP logins.
+//! - Each signed-in account keeps a warm pooled [`MailClient`] connection
+//!   (reconnecting transparently on idle timeout or network drop), eliminating
+//!   TCP + TLS + IMAP login + folder `LIST` overhead on every action.
+//! - Multi-account operations (`SyncAll`, `TrashBlocked`, `TrashBlockedSender`)
+//!   run in parallel across accounts.
+//! - Inbox sync runs *before* blocked-sender cleanup so new mail renders right away.
+//! - Message bodies are fetched lazily on demand (high priority) and hydrated
+//!   in small background batches (low priority, yielding immediately to user actions).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::auth::{self, Account, AuthError, CredentialStore, Provider};
+use crate::cache;
 use crate::filter::{self, Search};
 use crate::mail::{ApiError, InboxSync, Login, MailClient};
-use crate::model::Message;
+use crate::model::{BodyPartHint, Message};
 use crate::oauth;
 
+/// Reconnect pooled IMAP sessions that have sat idle longer than this (well
+/// below Gmail's ~29 min and Outlook's ~10 min server idle timeouts).
+const MAX_CONN_IDLE: Duration = Duration::from_secs(240);
+
+/// How many message bodies are fetched in one low-priority background batch.
+const PREFETCH_BATCH: usize = 8;
+
+/// Unique ID per tracked worker command, used to match [`Event::Done`] to sweeps.
+pub type CmdId = u64;
+
+/// A body-fetch request item: `(uid, bodystructure hint, rfc822 size)`.
+pub type BodyTarget = (u32, Option<BodyPartHint>, u32);
+
 pub enum Command {
-    /// Load the stored accounts. `prefer` is made active if it is among them.
+    /// Load the stored accounts from keychain/file and announce them immediately.
     Restore { prefer: Option<String> },
     /// Verify and add a Gmail account. It becomes the active one.
     SignIn(Account),
@@ -34,13 +53,23 @@ pub enum Command {
     SignOut(String),
     /// Choose the account whose INBOX is shown and acted on.
     Activate(String),
-    /// Trash blocked-sender mail in every account, then bring the active INBOX up to date.
-    /// `known` are the UIDs already loaded in the active account.
-    Sync { known: Vec<u32>, page: u32, blocked: Vec<String> },
-    /// Trash blocked-sender mail in every account, then bring every account's INBOX
-    /// up to date, keeping at most `page` messages each. `known` are the UIDs already
-    /// loaded, per account address.
-    SyncAll { known: Vec<(String, Vec<u32>)>, page: u32, blocked: Vec<String> },
+    /// Bring the active INBOX up to date, then optionally trash blocked-sender
+    /// mail in every account in the background.
+    Sync {
+        known: Vec<u32>,
+        uid_validity: Option<u32>,
+        page: u32,
+        blocked: Vec<String>,
+        run_blocked: bool,
+    },
+    /// Bring every account's INBOX up to date in parallel, then optionally trash
+    /// blocked-sender mail in every account.
+    SyncAll {
+        known: Vec<(String, Vec<u32>, Option<u32>)>,
+        page: u32,
+        blocked: Vec<String>,
+        run_blocked: bool,
+    },
     /// Load up to `page` messages older than UID `oldest` in the active account.
     LoadOlder { oldest: u32, page: u32 },
     /// Count messages in `account` matching a search (for the delete preview).
@@ -51,8 +80,16 @@ pub enum Command {
     TrashMessages { account: String, uids: Vec<u32> },
     /// Trash blocked-sender mail in every account now, and report the count even if zero.
     TrashBlocked { blocked: Vec<String> },
+    /// Trash mail from a single newly blocked sender across every account in parallel.
+    TrashBlockedSender { sender: String },
     /// Move every message in `account` to Trash. The UI asks for confirmation first.
     TrashEverything { account: String },
+    /// Immediately fetch the readable body of specific message(s) (high priority,
+    /// e.g. the user clicked an email). Does not emit [`Event::Done`].
+    FetchBodyNow { account: String, targets: Vec<BodyTarget> },
+    /// Queue low-priority background body hydration for an account's messages.
+    /// Replaces any pending prefetch queue for other accounts. Does not emit [`Event::Done`].
+    PrefetchBodies { account: String, targets: Vec<BodyTarget> },
 }
 
 /// A signed-in account, as the UI sees it (no secrets).
@@ -82,88 +119,241 @@ pub enum Event {
     /// One account's part of a [`Command::SyncAll`].
     SyncedAll { account: String, sync: InboxSync },
     Older { account: String, messages: Vec<Message>, total: usize },
+    /// Readable bodies fetched lazily (either on demand or via background prefetch).
+    BodiesLoaded { account: String, bodies: Vec<(u32, String, String)> },
     SearchResult { search: Search, count: usize, sample: Vec<Message> },
     /// Messages were moved to Trash. `uids` are INBOX UIDs, when known.
     /// `resync` asks the UI to refresh the INBOX afterwards.
     Trashed { count: usize, uids: Vec<u32>, what: String, resync: bool },
-    /// How far the blocked-mail cleanup has got: `fraction` from 0 to 1, and a line of status text.
-    Progress { fraction: f32, text: String },
-    /// The worker finished a command (sent after every command, success or not).
-    Done,
+    /// How far a sweeping job has got: `fraction` from 0 to 1, and a line of status text.
+    Progress { id: CmdId, fraction: f32, text: String },
+    /// A tracked foreground command finished (success or error).
+    Done { id: CmdId },
     /// An error to show to the user. `signed_out` is set when no account is left.
     /// `details` is the full technical text, shown only when the user asks.
     Error { message: String, details: Option<String>, signed_out: bool },
 }
 
 pub struct WorkerHandle {
-    tx: Sender<Command>,
+    state: Arc<WorkerState>,
+    prefetch: Arc<PrefetchQueue>,
     pub rx: Receiver<Event>,
-    /// Set to stop a Microsoft sign-in that is waiting for the user.
-    cancel: Arc<AtomicBool>,
+    next_id: AtomicU64,
 }
 
 impl WorkerHandle {
-    pub fn send(&self, cmd: Command) {
-        // The worker only exits when this handle is dropped, so send can't fail
-        // while we're alive; ignore the error just in case.
-        let _ = self.tx.send(cmd);
+    /// Send a tracked foreground command and return its [`CmdId`].
+    pub fn send(&self, cmd: Command) -> CmdId {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.dispatch(id, cmd);
+        id
+    }
+
+    /// Send an untracked fire-and-forget command (e.g. `Activate`, `FetchBodyNow`, `PrefetchBodies`).
+    pub fn send_untracked(&self, cmd: Command) {
+        self.dispatch(0, cmd);
     }
 
     pub fn sign_in_microsoft(&self, client_id: String) {
-        self.cancel.store(false, Ordering::Relaxed);
-        self.send(Command::SignInMicrosoft { client_id });
+        self.state.cancel.store(false, Ordering::Relaxed);
+        self.send_untracked(Command::SignInMicrosoft { client_id });
     }
 
     pub fn cancel_sign_in(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.state.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn dispatch(&self, id: CmdId, cmd: Command) {
+        match cmd {
+            Command::Activate(email) => {
+                let mut accs = self.state.accounts.lock().unwrap();
+                if accs.accounts.iter().any(|a| a.email == email) {
+                    accs.active = Some(email);
+                }
+            }
+            Command::PrefetchBodies { account, targets } => {
+                self.prefetch.enqueue(account, targets);
+            }
+            Command::FetchBodyNow { account, targets } => {
+                let state = self.state.clone();
+                state.urgent_waiting.fetch_add(1, Ordering::SeqCst);
+                std::thread::Builder::new()
+                    .name("gatekeep-body".into())
+                    .spawn(move || {
+                        let _guard = UrgentGuard(&state.urgent_waiting);
+                        if let Some(bodies) = state.with_account(&account, |c| c.fetch_bodies(&targets)) {
+                            state.emit(Event::BodiesLoaded { account, bodies });
+                        }
+                    })
+                    .expect("spawn body fetch thread");
+            }
+            other => {
+                let state = self.state.clone();
+                let tracked = id != 0;
+                let is_urgent = matches!(
+                    other,
+                    Command::TrashMessages { .. }
+                        | Command::Search { .. }
+                        | Command::LoadOlder { .. }
+                        | Command::TrashMatching { .. }
+                );
+                if is_urgent {
+                    state.urgent_waiting.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::Builder::new()
+                    .name("gatekeep-cmd".into())
+                    .spawn(move || {
+                        let _guard = is_urgent.then_some(UrgentGuard(&state.urgent_waiting));
+                        state.handle(id, other);
+                        if tracked {
+                            state.emit(Event::Done { id });
+                        }
+                    })
+                    .expect("spawn command thread");
+            }
+        }
+    }
+}
+
+struct UrgentGuard<'a>(&'a AtomicUsize);
+impl Drop for UrgentGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 pub fn spawn(ctx: eframe::egui::Context) -> WorkerHandle {
-    let (cmd_tx, cmd_rx) = channel::<Command>();
     let (evt_tx, evt_rx) = channel::<Event>();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
-    std::thread::Builder::new()
-        .name("gatekeep-worker".into())
-        .spawn(move || {
-            let mut worker = Worker {
-                accounts: Vec::new(),
-                active: None,
-                store: CredentialStore::Keychain,
-                tokens: HashMap::new(),
-                cancel: worker_cancel,
-                tx: evt_tx,
-                ctx,
-            };
-            while let Ok(cmd) = cmd_rx.recv() {
-                worker.handle(cmd);
-                worker.emit(Event::Done);
-            }
-        })
-        .expect("spawn worker thread");
+    let state = Arc::new(WorkerState {
+        accounts: Mutex::new(AccountsState {
+            accounts: Vec::new(),
+            active: None,
+            store: CredentialStore::Keychain,
+        }),
+        tokens: Mutex::new(HashMap::new()),
+        conns: Mutex::new(HashMap::new()),
+        cancel: Arc::new(AtomicBool::new(false)),
+        urgent_waiting: Arc::new(AtomicUsize::new(0)),
+        tx: evt_tx,
+        ctx,
+    });
+    let prefetch = Arc::new(PrefetchQueue::new());
+    spawn_prefetch_thread(state.clone(), prefetch.clone());
     WorkerHandle {
-        tx: cmd_tx,
+        state,
+        prefetch,
         rx: evt_rx,
-        cancel,
+        next_id: AtomicU64::new(0),
     }
 }
 
-struct Worker {
-    /// Every signed-in account; IMAP connections are opened from these on demand.
+/// Low-priority background body-hydration queue. Yields immediately whenever
+/// an urgent interactive command (open email, delete, search) is waiting.
+struct PrefetchQueue {
+    inner: Mutex<PrefetchInner>,
+    wake: Condvar,
+}
+
+struct PrefetchInner {
+    items: VecDeque<(String, BodyTarget)>,
+}
+
+impl PrefetchQueue {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PrefetchInner { items: VecDeque::new() }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn enqueue(&self, account: String, targets: Vec<BodyTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        // Keep items for the same account that aren't duplicates; prioritize newly
+        // enqueued items (newest view) at the front.
+        guard.items.retain(|(a, (u, _, _))| !(a == &account && targets.iter().any(|(nu, _, _)| nu == u)));
+        for t in targets.into_iter().rev() {
+            guard.items.push_front((account.clone(), t));
+        }
+        // Cap queue size so rapid switching never builds an unbounded backlog.
+        while guard.items.len() > 250 {
+            guard.items.pop_back();
+        }
+        self.wake.notify_one();
+    }
+
+    fn pop_batch(&self) -> Option<(String, Vec<BodyTarget>)> {
+        let mut guard = self.inner.lock().unwrap();
+        while guard.items.is_empty() {
+            guard = self.wake.wait(guard).unwrap();
+        }
+        let (account, first) = guard.items.pop_front()?;
+        let mut batch = Vec::with_capacity(PREFETCH_BATCH);
+        batch.push(first);
+        while batch.len() < PREFETCH_BATCH {
+            if guard.items.front().is_some_and(|(a, _)| a == &account) {
+                if let Some((_, t)) = guard.items.pop_front() {
+                    batch.push(t);
+                }
+            } else {
+                break;
+            }
+        }
+        Some((account, batch))
+    }
+}
+
+fn spawn_prefetch_thread(state: Arc<WorkerState>, queue: Arc<PrefetchQueue>) {
+    std::thread::Builder::new()
+        .name("gatekeep-prefetch".into())
+        .spawn(move || {
+            while let Some((account, batch)) = queue.pop_batch() {
+                // Yield briefly if the user has an urgent command waiting on a connection.
+                while state.urgent_waiting.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                // Skip silently if the account was signed out in the meantime.
+                if !state.has_account(&account) {
+                    continue;
+                }
+                // Don't surface transient errors from speculative background prefetch.
+                if let Some(bodies) = state.with_account_quiet(&account, |c| c.fetch_bodies(&batch))
+                    && !bodies.is_empty()
+                {
+                    state.emit(Event::BodiesLoaded { account, bodies });
+                }
+            }
+        })
+        .expect("spawn prefetch thread");
+}
+
+struct AccountsState {
     accounts: Vec<Account>,
-    /// Address of the account the inbox shows.
     active: Option<String>,
-    /// Where `accounts` is stored.
     store: CredentialStore,
+}
+
+/// Pooled IMAP connection for a single account.
+#[derive(Default)]
+struct AccountConn {
+    client: Option<(MailClient, Instant)>,
+}
+
+struct WorkerState {
+    accounts: Mutex<AccountsState>,
     /// Outlook access tokens (in memory only), keyed by lowercase address.
-    tokens: HashMap<String, (String, Instant)>,
+    tokens: Mutex<HashMap<String, (String, Instant)>>,
+    /// Per-account persistent IMAP connections, keyed by lowercase address.
+    conns: Mutex<HashMap<String, Arc<Mutex<AccountConn>>>>,
     cancel: Arc<AtomicBool>,
+    urgent_waiting: Arc<AtomicUsize>,
     tx: Sender<Event>,
     ctx: eframe::egui::Context,
 }
 
-impl Worker {
+impl WorkerState {
     fn emit(&self, e: Event) {
         let _ = self.tx.send(e);
         self.ctx.request_repaint();
@@ -178,50 +368,122 @@ impl Worker {
         });
     }
 
+    fn has_account(&self, email: &str) -> bool {
+        self.accounts
+            .lock()
+            .unwrap()
+            .accounts
+            .iter()
+            .any(|a| a.email == email)
+    }
+
+    fn get_account(&self, email: &str) -> Option<Account> {
+        self.accounts
+            .lock()
+            .unwrap()
+            .accounts
+            .iter()
+            .find(|a| a.email == email)
+            .cloned()
+    }
+
+    fn active_email(&self) -> Option<String> {
+        self.accounts.lock().unwrap().active.clone()
+    }
+
     fn emails(&self) -> Vec<String> {
-        self.accounts.iter().map(|a| a.email.clone()).collect()
+        self.accounts
+            .lock()
+            .unwrap()
+            .accounts
+            .iter()
+            .map(|a| a.email.clone())
+            .collect()
+    }
+
+    fn conn_slot(&self, email: &str) -> Arc<Mutex<AccountConn>> {
+        let key = email.to_lowercase();
+        let mut map = self.conns.lock().unwrap();
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(AccountConn::default())))
+            .clone()
+    }
+
+    fn store_warm_client(&self, email: &str, client: MailClient) {
+        let slot = self.conn_slot(email);
+        let mut guard = slot.lock().unwrap();
+        if let Some((old, _)) = guard.client.replace((client, Instant::now())) {
+            old.logout();
+        }
+    }
+
+    fn drop_connection(&self, email: &str) {
+        let key = email.to_lowercase();
+        let slot = self.conns.lock().unwrap().remove(&key);
+        if let Some(slot) = slot
+            && let Some((client, _)) = slot.lock().unwrap().client.take()
+        {
+            client.logout();
+        }
     }
 
     /// Tell the UI which accounts are signed in, or that none are.
-    fn announce(&mut self) {
-        if self.accounts.is_empty() {
-            self.active = None;
+    fn announce(&self) {
+        let mut accs = self.accounts.lock().unwrap();
+        if accs.accounts.is_empty() {
+            accs.active = None;
+            drop(accs);
             self.emit(Event::SignedOut);
             return;
         }
-        let active_is_valid = self
+        let active_is_valid = accs
             .active
             .as_ref()
-            .is_some_and(|a| self.accounts.iter().any(|acc| &acc.email == a));
+            .is_some_and(|a| accs.accounts.iter().any(|acc| &acc.email == a));
         if !active_is_valid {
-            self.active = Some(self.accounts[0].email.clone());
+            accs.active = Some(accs.accounts[0].email.clone());
         }
-        let active = self.active.clone().unwrap_or_default();
-        let accounts = self
+        let active = accs.active.clone().unwrap_or_default();
+        let store = accs.store;
+        let accounts = accs
             .accounts
             .iter()
-            .map(|a| AccountInfo { email: a.email.clone(), provider: a.provider, client_id: a.client_id.clone() })
+            .map(|a| AccountInfo {
+                email: a.email.clone(),
+                provider: a.provider,
+                client_id: a.client_id.clone(),
+            })
             .collect();
-        self.emit(Event::SignedIn { accounts, active, store: self.store });
+        drop(accs);
+        self.emit(Event::SignedIn { accounts, active, store });
     }
 
     /// Write the account list to the keychain (or the fallback file).
-    fn save(&mut self) -> Result<(), AuthError> {
-        if self.accounts.is_empty() {
+    fn save_accounts_locked(accs: &mut AccountsState) -> Result<(), AuthError> {
+        if accs.accounts.is_empty() {
             return auth::delete_all_accounts();
         }
-        self.store = auth::save_accounts(&self.accounts)?;
+        accs.store = auth::save_accounts(&accs.accounts)?;
         Ok(())
     }
 
     /// Remove one account from this device. Used for sign-out and revoked credentials.
-    fn forget(&mut self, email: &str) {
-        self.accounts.retain(|a| !a.email.eq_ignore_ascii_case(email));
-        self.tokens.remove(&email.to_lowercase());
-        if self.active.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(email)) {
-            self.active = None;
-        }
-        let saved = self.save();
+    fn forget(&self, email: &str) {
+        self.drop_connection(email);
+        self.tokens.lock().unwrap().remove(&email.to_lowercase());
+        cache::remove_account(email);
+        let saved = {
+            let mut accs = self.accounts.lock().unwrap();
+            accs.accounts.retain(|a| !a.email.eq_ignore_ascii_case(email));
+            if accs
+                .active
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(email))
+            {
+                accs.active = None;
+            }
+            Self::save_accounts_locked(&mut accs)
+        };
         // Announce first: the UI clears errors when it hears about a sign-in.
         self.announce();
         if let Err(e) = saved {
@@ -230,12 +492,16 @@ impl Worker {
     }
 
     /// Add (or replace) a verified account and make it the active one.
-    fn add_account(&mut self, account: Account) {
+    fn add_account(&self, account: Account, warm_client: MailClient) {
         let email = account.email.clone();
-        self.accounts.retain(|a| !a.email.eq_ignore_ascii_case(&email));
-        self.accounts.push(account);
-        self.active = Some(email);
-        let saved = self.save();
+        self.store_warm_client(&email, warm_client);
+        let saved = {
+            let mut accs = self.accounts.lock().unwrap();
+            accs.accounts.retain(|a| !a.email.eq_ignore_ascii_case(&email));
+            accs.accounts.push(account);
+            accs.active = Some(email);
+            Self::save_accounts_locked(&mut accs)
+        };
         self.announce();
         if let Err(e) = saved {
             self.error(e.into(), false);
@@ -254,53 +520,93 @@ impl Worker {
         });
     }
 
-    fn handle(&mut self, cmd: Command) {
+    fn handle(&self, id: CmdId, cmd: Command) {
         match cmd {
             Command::Restore { prefer } => match auth::load_accounts() {
-                Some((accounts, store)) => self.restore(accounts, store, prefer),
+                Some((accounts, store)) => {
+                    // Announce immediately without blocking startup on IMAP handshakes!
+                    // Any revoked credentials are caught and forgotten on the first real sync.
+                    let mut accs = self.accounts.lock().unwrap();
+                    accs.accounts = accounts;
+                    accs.store = store;
+                    accs.active = prefer.filter(|p| accs.accounts.iter().any(|a| &a.email == p));
+                    drop(accs);
+                    self.announce();
+                }
                 None => self.announce(),
             },
             Command::SignIn(account) => {
                 let login = Login::Password(&account.app_password);
-                match verify(&account.email, account.provider, login) {
-                    Ok(()) => self.add_account(account),
+                match connect_and_verify(&account.email, account.provider, login) {
+                    Ok(client) => self.add_account(account, client),
                     Err(e) => self.sign_in_failed(e),
                 }
             }
             Command::SignInMicrosoft { client_id } => match self.microsoft_sign_in(&client_id) {
-                Ok(account) => self.add_account(account),
+                Ok((account, client)) => self.add_account(account, client),
                 Err(e) => self.sign_in_failed(e),
             },
             Command::SignOut(email) => self.forget(&email),
-            Command::Activate(email) => {
-                if self.accounts.iter().any(|a| a.email == email) {
-                    self.active = Some(email);
-                }
-            }
-            Command::Sync { known, page, blocked } => {
-                let Some(active) = self.active.clone() else {
+            Command::Activate(_) | Command::FetchBodyNow { .. } | Command::PrefetchBodies { .. } => {}
+            Command::Sync {
+                known,
+                uid_validity,
+                page,
+                blocked,
+                run_blocked,
+            } => {
+                let Some(active) = self.active_email() else {
                     self.announce();
                     return;
                 };
-                self.trash_blocked_quietly(&blocked);
-                if let Some(mut sync) = self.with_account(&active, |c| c.sync_inbox(&known, page)) {
+                // Sync INBOX first so new mail renders immediately, before any blocked sweep.
+                if let Some(mut sync) = self.with_account(&active, |c| {
+                    let mut s = c.sync_inbox(&known, uid_validity, page)?;
+                    trash_blocked_from_new(c, &mut s, &blocked);
+                    Ok(s)
+                }) {
                     tag(&mut sync.new, &active);
                     self.emit(Event::Synced { account: active, sync });
                 }
+                if run_blocked {
+                    self.trash_blocked_quietly(&blocked);
+                }
             }
-            Command::SyncAll { known, page, blocked } => {
-                self.trash_blocked_quietly(&blocked);
-                for email in self.emails() {
-                    let known = known.iter().find(|(a, _)| *a == email).map_or(&[][..], |(_, k)| k.as_slice());
-                    // One account failing (e.g. offline) is reported and the others still sync.
-                    if let Some(mut sync) = self.with_account(&email, |c| c.sync_inbox(known, page)) {
-                        tag(&mut sync.new, &email);
-                        self.emit(Event::SyncedAll { account: email, sync });
+            Command::SyncAll {
+                known,
+                page,
+                blocked,
+                run_blocked,
+            } => {
+                let emails = self.emails();
+                // Sync every account's INBOX in parallel!
+                std::thread::scope(|s| {
+                    for email in &emails {
+                        let known_entry = known.iter().find(|(a, _, _)| a == email);
+                        let known_uids = known_entry.map_or(&[][..], |(_, k, _)| k.as_slice());
+                        let uid_validity = known_entry.and_then(|(_, _, v)| *v);
+                        let blocked = &blocked;
+                        s.spawn(move || {
+                            if let Some(mut sync) = self.with_account(email, |c| {
+                                let mut res = c.sync_inbox(known_uids, uid_validity, page)?;
+                                trash_blocked_from_new(c, &mut res, blocked);
+                                Ok(res)
+                            }) {
+                                tag(&mut sync.new, email);
+                                self.emit(Event::SyncedAll {
+                                    account: email.clone(),
+                                    sync,
+                                });
+                            }
+                        });
                     }
+                });
+                if run_blocked {
+                    self.trash_blocked_quietly(&blocked);
                 }
             }
             Command::LoadOlder { oldest, page } => {
-                if let Some(account) = self.active.clone()
+                if let Some(account) = self.active_email()
                     && let Some((mut messages, total)) =
                         self.with_account(&account, |c| c.fetch_older(oldest, page))
                 {
@@ -325,7 +631,7 @@ impl Worker {
                 }
             }
             Command::TrashBlocked { blocked } => {
-                if let Some(count) = self.trash_blocked(&blocked, true) {
+                if let Some(count) = self.trash_blocked(id, &blocked, true) {
                     self.emit(Event::Trashed {
                         count,
                         uids: Vec::new(),
@@ -334,16 +640,29 @@ impl Worker {
                     });
                 }
             }
+            Command::TrashBlockedSender { sender } => {
+                if let Some(count) = self.trash_blocked(id, std::slice::from_ref(&sender), false) {
+                    if count > 0 {
+                        self.emit(Event::Trashed {
+                            count,
+                            uids: Vec::new(),
+                            what: format!("from {sender}"),
+                            resync: true,
+                        });
+                    }
+                }
+            }
             Command::TrashEverything { account } => {
-                // Same progress plumbing as trash_blocked: the closure can't borrow self.
                 let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                 let mut progress = |fraction: f32, moved: usize| {
                     let s = if moved == 1 { "" } else { "s" };
                     let text = format!("{moved} email{s} moved to Trash so far");
-                    let _ = tx.send(Event::Progress { fraction, text });
+                    let _ = tx.send(Event::Progress { id, fraction, text });
                     ctx.request_repaint();
                 };
-                if let Some(count) = self.with_account(&account, |c| c.trash_everything_with_progress(&mut progress)) {
+                if let Some(count) =
+                    self.with_account(&account, |c| c.trash_everything_with_progress(&mut progress))
+                {
                     log::info!("trashed all {count} messages in the account");
                     self.emit(Event::Trashed {
                         count,
@@ -366,53 +685,77 @@ impl Worker {
         }
     }
 
-    /// [`Worker::trash_blocked`] before a sync: no progress, and a notice only if something moved.
-    fn trash_blocked_quietly(&mut self, blocked: &[String]) {
-        if let Some(trashed) = self.trash_blocked(blocked, false)
+    /// [`Self::trash_blocked`] after a sync: no progress modal, and a notice only if something moved.
+    fn trash_blocked_quietly(&self, blocked: &[String]) {
+        if let Some(trashed) = self.trash_blocked(0, blocked, false)
             && trashed > 0
         {
             self.emit(Event::Trashed {
                 count: trashed,
                 uids: Vec::new(),
                 what: "from blocked senders".into(),
-                resync: false,
+                resync: true,
             });
         }
     }
 
-    /// Trash mail from blocked senders in every signed-in account, not only the
-    /// one shown. `None` if the block list is empty (an empty filter must never run).
-    /// With `report`, sends [`Event::Progress`] as it goes.
-    fn trash_blocked(&mut self, blocked: &[String], report: bool) -> Option<usize> {
+    /// Trash mail from blocked senders in every signed-in account in parallel.
+    /// `None` if the block list is empty (an empty filter must never run).
+    fn trash_blocked(&self, id: CmdId, blocked: &[String], report: bool) -> Option<usize> {
         let search = filter::blocked_search(blocked)?;
         let emails = self.emails();
-        let n = emails.len().max(1) as f32;
-        let mut trashed = 0;
-        for (i, email) in emails.iter().enumerate() {
-            // The closure can't borrow `self` (with_account holds it), so it sends events itself.
-            let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-            let label = format!("Checking {email} ({} of {})", i + 1, emails.len());
-            let before = trashed;
-            let mut progress = |f: f32, moved: usize| {
-                if report {
-                    let text = format!("{label} · {} moved to Trash", before + moved);
-                    let _ = tx.send(Event::Progress { fraction: (i as f32 + f) / n, text });
-                    ctx.request_repaint();
-                }
-            };
-            progress(0.0, 0);
-            trashed += self
-                .with_account(email, |c| c.trash_matching_with_progress(&search, &mut progress))
-                .unwrap_or(0);
+        let n = emails.len().max(1);
+        let progress_state = Mutex::new((vec![0.0f32; n], vec![0usize; n]));
+        let trashed = AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for (i, email) in emails.iter().enumerate() {
+                let search = &search;
+                let progress_state = &progress_state;
+                let trashed = &trashed;
+                s.spawn(move || {
+                    let mut on_progress = |f: f32, moved: usize| {
+                        if report {
+                            let (total_frac, total_moved) = {
+                                let mut guard = progress_state.lock().unwrap();
+                                guard.0[i] = f.clamp(0.0, 1.0);
+                                guard.1[i] = moved;
+                                let avg = guard.0.iter().sum::<f32>() / n as f32;
+                                let sum = guard.1.iter().sum::<usize>();
+                                (avg, sum)
+                            };
+                            let text = format!(
+                                "Checking {} account{} · {total_moved} moved to Trash",
+                                n,
+                                if n == 1 { "" } else { "s" }
+                            );
+                            self.emit(Event::Progress {
+                                id,
+                                fraction: total_frac,
+                                text,
+                            });
+                        }
+                    };
+                    on_progress(0.0, 0);
+                    let moved = self
+                        .with_account(email, |c| c.trash_matching_with_progress(search, &mut on_progress))
+                        .unwrap_or(0);
+                    on_progress(1.0, moved);
+                    trashed.fetch_add(moved, Ordering::Relaxed);
+                });
+            }
+        });
+
+        let total = trashed.load(Ordering::Relaxed);
+        if total > 0 {
+            log::info!("trashed {total} messages from blocked senders");
         }
-        if trashed > 0 {
-            log::info!("trashed {trashed} messages from blocked senders");
-        }
-        Some(trashed)
+        Some(total)
     }
 
-    /// Run the device code flow, then confirm the account can use IMAP.
-    fn microsoft_sign_in(&mut self, client_id: &str) -> Result<Account, ApiError> {
+    /// Run the device code flow, then confirm the account can use IMAP and keep
+    /// the warm connection open.
+    fn microsoft_sign_in(&self, client_id: &str) -> Result<(Account, MailClient), ApiError> {
         let code = oauth::start_device_flow(client_id)?;
         self.emit(Event::DeviceCode {
             user_code: code.user_code.clone(),
@@ -426,40 +769,51 @@ impl Worker {
             .refresh_token
             .clone()
             .ok_or_else(|| AuthError::OAuth("Microsoft didn't return a refresh token.".into()))?;
-        verify(&email, Provider::Outlook, Login::Token(&tokens.access_token))?;
-        self.tokens.insert(email.to_lowercase(), (tokens.access_token, tokens.expires_at));
-        Ok(Account::outlook(&email, client_id, &refresh_token))
+        let client = connect_and_verify(&email, Provider::Outlook, Login::Token(&tokens.access_token))?;
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(email.to_lowercase(), (tokens.access_token, tokens.expires_at));
+        Ok((Account::outlook(&email, client_id, &refresh_token), client))
     }
 
     /// A valid Outlook access token for `account`: cached, or refreshed (in
     /// which case a rotated refresh token is saved).
-    fn access_token(&mut self, account: &Account, allow_cached: bool) -> Result<String, ApiError> {
+    fn access_token(&self, account: &Account, allow_cached: bool) -> Result<String, ApiError> {
         let key = account.email.to_lowercase();
-        if allow_cached
-            && let Some((token, expires)) = self.tokens.get(&key)
-            && Instant::now() < *expires
-        {
-            return Ok(token.clone());
-        }
-        let tokens = oauth::refresh(&account.client_id, &account.refresh_token)?;
-        if let Some(new) = tokens.refresh_token.filter(|r| *r != account.refresh_token)
-            && let Some(stored) = self.accounts.iter_mut().find(|a| a.email == account.email)
-        {
-            stored.refresh_token = new;
-            if let Err(e) = self.save() {
-                log::warn!("could not save refreshed Microsoft token ({})", e.kind());
+        if allow_cached {
+            let guard = self.tokens.lock().unwrap();
+            if let Some((token, expires)) = guard.get(&key)
+                && Instant::now() < *expires
+            {
+                return Ok(token.clone());
             }
         }
-        self.tokens.insert(key, (tokens.access_token.clone(), tokens.expires_at));
+        let tokens = oauth::refresh(&account.client_id, &account.refresh_token)?;
+        if let Some(new) = tokens.refresh_token.filter(|r| *r != account.refresh_token) {
+            let mut accs = self.accounts.lock().unwrap();
+            if let Some(stored) = accs.accounts.iter_mut().find(|a| a.email == account.email) {
+                stored.refresh_token = new;
+                if let Err(e) = Self::save_accounts_locked(&mut accs) {
+                    log::warn!("could not save refreshed Microsoft token ({})", e.kind());
+                }
+            }
+        }
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(key, (tokens.access_token.clone(), tokens.expires_at));
         Ok(tokens.access_token)
     }
 
-    /// Log in to one account's IMAP server.
-    fn connect(&mut self, account: &Account) -> Result<MailClient, ApiError> {
+    /// Open a fresh IMAP connection for one account.
+    fn connect(&self, account: &Account) -> Result<MailClient, ApiError> {
         match account.provider {
-            Provider::Gmail => MailClient::connect(&account.email, account.provider, Login::Password(&account.app_password)),
+            Provider::Gmail => {
+                MailClient::connect(&account.email, account.provider, Login::Password(&account.app_password))
+            }
             Provider::Outlook => {
-                let had_cached = self.tokens.contains_key(&account.email.to_lowercase());
+                let had_cached = self.tokens.lock().unwrap().contains_key(&account.email.to_lowercase());
                 let token = self.access_token(account, true)?;
                 match MailClient::connect(&account.email, account.provider, Login::Token(&token)) {
                     // A cached token may have been invalidated early; retry once with a fresh one.
@@ -473,21 +827,71 @@ impl Worker {
         }
     }
 
-    /// Run `f` on a fresh connection to one account. Errors are reported to the UI
-    /// and give `None`; rejected credentials forget that account.
-    fn with_account<T>(&mut self, email: &str, f: impl FnOnce(&mut MailClient) -> Result<T, ApiError>) -> Option<T> {
-        let account = self.accounts.iter().find(|a| a.email == email)?.clone();
-        let result = self.connect(&account).and_then(|mut client| {
-            let out = f(&mut client);
-            client.logout();
-            out
-        });
-        match result {
+    /// Run `f` on `email`'s pooled IMAP connection, reconnecting transparently
+    /// once if a previously idle connection has been closed by the server.
+    fn run_pooled<T>(
+        &self,
+        account: &Account,
+        mut f: impl FnMut(&mut MailClient) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let slot = self.conn_slot(&account.email);
+        let mut guard = slot.lock().unwrap();
+
+        // Discard connections that have been idle longer than MAX_CONN_IDLE.
+        if let Some((_, last_used)) = &guard.client
+            && last_used.elapsed() > MAX_CONN_IDLE
+            && let Some((old, _)) = guard.client.take()
+        {
+            old.logout();
+        }
+
+        // Fast path: reuse an already-authenticated connection.
+        if let Some((ref mut client, ref mut last_used)) = guard.client {
+            match f(client) {
+                Ok(v) => {
+                    *last_used = Instant::now();
+                    return Ok(v);
+                }
+                Err(e) if e.is_connection_error() => {
+                    // Connection went stale; drop it and reconnect once below.
+                    log::debug!("pooled connection dropped ({e}); reconnecting");
+                    guard.client = None;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Open a fresh connection, run `f`, and keep it pooled if healthy.
+        let mut client = self.connect(account)?;
+        let out = f(&mut client);
+        match out {
+            Ok(v) => {
+                guard.client = Some((client, Instant::now()));
+                Ok(v)
+            }
+            Err(e) => {
+                if !e.is_connection_error() {
+                    // Protocol-level error on an otherwise healthy connection: keep it pooled.
+                    guard.client = Some((client, Instant::now()));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Run `f` on `email`'s pooled connection. Errors are reported to the UI;
+    /// rejected credentials forget that account.
+    fn with_account<T>(
+        &self,
+        email: &str,
+        f: impl FnMut(&mut MailClient) -> Result<T, ApiError>,
+    ) -> Option<T> {
+        let account = self.get_account(email)?;
+        match self.run_pooled(&account, f) {
             Ok(v) => Some(v),
-            // The App Password or Microsoft sign-in was revoked while we were running.
             Err(e @ ApiError::Auth(AuthError::Rejected(_))) => {
                 self.forget(&account.email);
-                let signed_out = self.accounts.is_empty();
+                let signed_out = self.accounts.lock().unwrap().accounts.is_empty();
                 self.error(e, signed_out);
                 None
             }
@@ -498,39 +902,45 @@ impl Worker {
         }
     }
 
-    /// Check the stored accounts still work. Revoked ones are forgotten; accounts
-    /// that failed for another reason (e.g. offline) are kept.
-    fn restore(&mut self, stored: Vec<Account>, store: CredentialStore, prefer: Option<String>) {
-        self.accounts = stored;
-        self.store = store;
-        let mut errors: Vec<ApiError> = Vec::new();
-        let mut rejected = Vec::new();
-        for account in self.accounts.clone() {
-            let result = self.connect(&account).and_then(|mut client| {
-                let count = client.inbox_count();
-                client.logout();
-                count
-            });
-            match result {
-                Ok(n) => log::info!("restored account; INBOX has {n} messages"),
-                Err(e @ ApiError::Auth(AuthError::Rejected(_))) => {
-                    rejected.push(account.email);
-                    errors.push(e);
-                }
-                Err(e) => errors.push(e),
+    /// Quiet variant used for speculative background prefetch (doesn't toast transient errors).
+    fn with_account_quiet<T>(
+        &self,
+        email: &str,
+        f: impl FnMut(&mut MailClient) -> Result<T, ApiError>,
+    ) -> Option<T> {
+        let account = self.get_account(email)?;
+        match self.run_pooled(&account, f) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                log::debug!("background prefetch skipped ({}): {e}", account.email);
+                None
             }
         }
-        self.accounts.retain(|a| !rejected.contains(&a.email));
-        self.active = prefer.filter(|p| self.accounts.iter().any(|a| &a.email == p));
-        let saved = if rejected.is_empty() { Ok(()) } else { self.save() };
-        // Announce before the errors: the UI clears errors when it hears about a sign-in.
-        self.announce();
-        if let Err(e) = saved {
-            errors.push(e.into());
+    }
+}
+
+/// Immediately trash any newly fetched INBOX messages from blocked senders on
+/// the already-open connection and remove them from `sync.new` so blocked mail
+/// never flickers into the inbox list.
+fn trash_blocked_from_new(client: &mut MailClient, sync: &mut InboxSync, blocked: &[String]) {
+    if blocked.is_empty() || sync.new.is_empty() {
+        return;
+    }
+    let matcher = filter::BlockedMatcher::new(blocked);
+    let mut blocked_uids = Vec::new();
+    for m in &sync.new {
+        if let Some(from) = &m.from
+            && matcher.is_blocked(&from.email)
+        {
+            blocked_uids.push(m.uid);
         }
-        for e in errors {
-            self.error(e, false);
-        }
+    }
+    if blocked_uids.is_empty() {
+        return;
+    }
+    if client.trash_inbox_uids(&blocked_uids).is_ok() {
+        sync.new.retain(|m| !blocked_uids.contains(&m.uid));
+        sync.total = sync.total.saturating_sub(blocked_uids.len());
     }
 }
 
@@ -541,10 +951,11 @@ fn tag(messages: &mut [Message], account: &str) {
     }
 }
 
-/// Log in and open INBOX read-only to confirm the account works.
-fn verify(email: &str, provider: Provider, login: Login<'_>) -> Result<(), ApiError> {
+/// Log in and open INBOX read-only to confirm the account works, returning the
+/// warm connection so it can be pooled right away.
+fn connect_and_verify(email: &str, provider: Provider, login: Login<'_>) -> Result<MailClient, ApiError> {
     let mut client = MailClient::connect(email, provider, login)?;
-    let count = client.inbox_count();
-    client.logout();
-    count.map(|n| log::info!("signed in; INBOX has {n} messages"))
+    let count = client.inbox_count()?;
+    log::info!("signed in; INBOX has {count} messages");
+    Ok(client)
 }

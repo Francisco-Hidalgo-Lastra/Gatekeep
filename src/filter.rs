@@ -5,6 +5,8 @@
 //! `SEARCH` criteria, and every match is then checked again locally with
 //! [`Search::matches`], because Outlook's server-side search is fuzzy.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Local, NaiveDate};
 
 use crate::auth::Provider;
@@ -192,8 +194,73 @@ pub fn blocked_search(blocked: &[String]) -> Option<Search> {
     .non_empty()
 }
 
+/// Pre-normalized lookup structure for the block list.
+///
+/// Turns per-frame UI checks and sync-time filtering from O(N) string
+/// allocations into O(1) hash lookups.
+#[derive(Debug, Clone, Default)]
+pub struct BlockedMatcher {
+    /// Lowercased exact email -> original entry in `blocked_senders`.
+    emails: HashMap<String, String>,
+    /// Lowercased domain -> original entry in `blocked_senders`.
+    domains: HashMap<String, String>,
+}
+
+impl BlockedMatcher {
+    pub fn new(blocked: &[String]) -> Self {
+        let mut emails = HashMap::new();
+        let mut domains = HashMap::new();
+        for entry in blocked {
+            if let Ok(norm) = validate_sender(entry) {
+                if norm.contains('@') {
+                    emails.entry(norm).or_insert_with(|| entry.clone());
+                } else {
+                    domains.entry(norm).or_insert_with(|| entry.clone());
+                }
+            }
+        }
+        Self { emails, domains }
+    }
+
+    /// Return the block-list entry covering `email` (exact match or domain/parent domain).
+    pub fn blocked_by(&self, email: &str) -> Option<&str> {
+        if self.emails.is_empty() && self.domains.is_empty() {
+            return None;
+        }
+        let lower = email.trim().to_ascii_lowercase();
+        if let Some(entry) = self.emails.get(&lower) {
+            return Some(entry.as_str());
+        }
+        let domain = lower.rsplit_once('@').map_or(lower.as_str(), |(_, d)| d);
+        self.domain_blocked_by(domain)
+    }
+
+    /// Return the domain block-list entry covering `domain` (exact or parent domain).
+    pub fn domain_blocked_by(&self, domain: &str) -> Option<&str> {
+        if self.domains.is_empty() {
+            return None;
+        }
+        let lower = domain.trim().trim_start_matches('@').to_ascii_lowercase();
+        let mut cur = lower.as_str();
+        loop {
+            if let Some(entry) = self.domains.get(cur) {
+                return Some(entry.as_str());
+            }
+            match cur.split_once('.') {
+                Some((_, parent)) if parent.contains('.') => cur = parent,
+                _ => return None,
+            }
+        }
+    }
+
+    pub fn is_blocked(&self, email: &str) -> bool {
+        self.blocked_by(email).is_some()
+    }
+}
+
 /// The block-list entry that covers this address, if any (an exact address,
 /// or a domain covering it or one of its parent domains).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn blocked_by<'a>(blocked: &'a [String], email: &str) -> Option<&'a str> {
     blocked
         .iter()
@@ -362,6 +429,9 @@ mod tests {
             body: String::new(),
             date: Some(now - chrono::Duration::days(days_old)),
             unread: false,
+            size: 0,
+            body_loaded: true,
+            body_part: None,
         }
     }
 
@@ -394,6 +464,16 @@ mod tests {
         assert_eq!(blocked_by(&list, "News@Shop.com"), Some("news@shop.com"));
         assert_eq!(blocked_by(&list, "x@mail.spam.net"), Some("spam.net"));
         assert_eq!(blocked_by(&list, "other@shop.com"), None);
+
+        let matcher = BlockedMatcher::new(&list);
+        assert_eq!(matcher.blocked_by("News@Shop.com"), Some("news@shop.com"));
+        assert_eq!(matcher.blocked_by("x@mail.spam.net"), Some("spam.net"));
+        assert_eq!(matcher.blocked_by("a@b.c.spam.net"), Some("spam.net"));
+        assert_eq!(matcher.blocked_by("other@shop.com"), None);
+        assert_eq!(matcher.blocked_by("x@notspam.net"), None);
+        assert_eq!(matcher.domain_blocked_by("mail.spam.net"), Some("spam.net"));
+        assert_eq!(matcher.domain_blocked_by("shop.com"), None);
+
         assert_eq!(domain_of("A@Mail.Shop.com").as_deref(), Some("mail.shop.com"));
         assert_eq!(domain_of("nobody"), None);
         assert!(is_public_mail_domain("gmail.com"));

@@ -9,6 +9,7 @@
 //! the README for how to create one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -80,14 +81,20 @@ fn oauth_error(msg: impl Into<String>) -> ApiError {
     ApiError::Auth(AuthError::OAuth(msg.into()))
 }
 
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .build()
+            .into()
+    })
+}
+
 fn post(endpoint: &str, form: &[(&str, &str)]) -> Result<Reply, ApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(HTTP_TIMEOUT))
-        .build()
-        .into();
     let url = format!("{AUTHORITY}/{endpoint}");
-    let mut response = agent
+    let mut response = http_agent()
         .post(&url)
         .send_form(form.iter().copied())
         .map_err(|e| ApiError::Network(format!("could not reach Microsoft sign-in ({e})")))?;

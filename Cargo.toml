@@ -19,3 +19,12 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
 ureq = "3.5.2"
+
+# Optimize heavy dependencies (egui/wgpu/rustls/html2text/mail-parser) even in
+# dev builds so `cargo run` is smooth without slowing incremental rebuilds.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

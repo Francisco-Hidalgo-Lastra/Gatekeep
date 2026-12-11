@@ -9,23 +9,36 @@
 //! has no All Mail and no Gmail syntax, so it searches each folder with
 //! standard IMAP criteria and re-checks every match locally before acting on it.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use chrono::{Local, TimeZone};
+use imap_proto::types::{BodyContentCommon, BodyContentSinglePart, BodyStructure, ContentEncoding, SectionPath};
 use imap_proto::NameAttribute;
 use mail_parser::{MessageParser, PartKind};
 
 use crate::auth::{AuthError, Provider};
 use crate::filter::Search;
-use crate::model::{Address, Message};
+use crate::model::{Address, BodyPartHint, Message};
 
 const IMAP_PORT: u16 = 993;
-/// Messages larger than this (usually big attachments) are listed from their
-/// headers only, so a refresh doesn't download megabytes of attachments.
-const MAX_BODY_BYTES: u32 = 1024 * 1024;
+/// Messages (or individual text parts) larger than this are skipped so we don't
+/// download megabytes of raw attachments or giant newsletters.
+pub const MAX_BODY_BYTES: u32 = 1024 * 1024;
 const SNIPPET_LEN: usize = 200;
 /// How many messages go in one IMAP MOVE command when trashing.
-const MOVE_BATCH: usize = 100;
+const MOVE_BATCH: usize = 200;
 /// How many messages' headers are fetched at once when re-checking search results.
-const HEADER_BATCH: usize = 50;
+const HEADER_BATCH: usize = 100;
+
+/// Minimal fetch query for listing INBOX messages: only the headers shown in
+/// the UI plus `BODYSTRUCTURE` so bodies can be fetched lazily without
+/// downloading attachments.
+const LIST_FETCH_QUERY: &str =
+    "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])";
+
+/// Minimal fetch query for search previews and Outlook search verification.
+const PREVIEW_HEADER_QUERY: &str = "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])";
+const FROM_ONLY_HEADER_QUERY: &str = "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM)])";
 
 type ImapSession = imap::Session<imap::Connection>;
 
@@ -62,6 +75,12 @@ impl ApiError {
             Self::Server(_) => "server",
         }
     }
+
+    /// True if this error likely indicates a dropped/idle TCP or IMAP session
+    /// that can be transparently retried on a fresh connection.
+    pub fn is_connection_error(&self) -> bool {
+        matches!(self, Self::Network(_))
+    }
 }
 
 impl From<AuthError> for ApiError {
@@ -76,9 +95,10 @@ fn map_imap_error(e: imap::Error) -> ApiError {
         E::Io(io) => ApiError::Network(io.to_string()),
         E::RustlsHandshake(_) => ApiError::Network("TLS handshake with the mail server failed".into()),
         E::ConnectionLost => ApiError::Network("connection to the mail server was lost".into()),
+        // Servers send BYE when closing an idle connection; treat as a network drop so the pool reconnects.
+        E::Bye(bye) => ApiError::Network(format!("server closed the connection ({})", bye.information)),
         E::No(no) => ApiError::Server(no.information),
         E::Bad(bad) => ApiError::Server(bad.information),
-        E::Bye(bye) => ApiError::Server(bye.information),
         other => ApiError::Server(format!("unexpected response ({other:?})")),
     }
 }
@@ -110,10 +130,19 @@ impl imap::Authenticator for XOAuth2<'_> {
     }
 }
 
-/// An authenticated IMAP connection to one account.
+/// An authenticated, reusable IMAP connection to one account.
+///
+/// Caches discovered special mailboxes (Trash, All Mail, searchable folders) and
+/// tracks the currently open mailbox so consecutive operations avoid redundant
+/// `LIST` and `SELECT`/`EXAMINE` round-trips.
 pub struct MailClient {
     session: ImapSession,
     provider: Provider,
+    /// Currently open mailbox name and whether it's open read-write (`SELECT`).
+    open_mailbox: Option<(String, bool)>,
+    folders_cache: Option<Vec<(String, Vec<NameAttribute<'static>>)>>,
+    trash_cache: Option<String>,
+    all_mail_cache: Option<String>,
 }
 
 impl MailClient {
@@ -138,145 +167,373 @@ impl MailClient {
                     other => map_imap_error(other),
                 })?,
         };
-        Ok(Self { session, provider })
+        Ok(Self {
+            session,
+            provider,
+            open_mailbox: None,
+            folders_cache: None,
+            trash_cache: None,
+            all_mail_cache: None,
+        })
+    }
+
+    fn examine_fresh(&mut self, mailbox: &str) -> Result<imap::types::Mailbox, ApiError> {
+        self.open_mailbox = None;
+        let mb = self.session.examine(mailbox).map_err(map_imap_error)?;
+        self.open_mailbox = Some((mailbox.to_owned(), false));
+        Ok(mb)
+    }
+
+    fn ensure_examined(&mut self, mailbox: &str) -> Result<(), ApiError> {
+        if self.open_mailbox.as_ref().is_some_and(|(m, rw)| m == mailbox && !*rw) {
+            return Ok(());
+        }
+        self.examine_fresh(mailbox)?;
+        Ok(())
+    }
+
+    fn ensure_selected(&mut self, mailbox: &str) -> Result<(), ApiError> {
+        if self.open_mailbox.as_ref().is_some_and(|(m, rw)| m == mailbox && *rw) {
+            return Ok(());
+        }
+        self.open_mailbox = None;
+        self.session.select(mailbox).map_err(map_imap_error)?;
+        self.open_mailbox = Some((mailbox.to_owned(), true));
+        Ok(())
+    }
+
+    fn select_fresh(&mut self, mailbox: &str) -> Result<imap::types::Mailbox, ApiError> {
+        self.open_mailbox = None;
+        let mb = self.session.select(mailbox).map_err(map_imap_error)?;
+        self.open_mailbox = Some((mailbox.to_owned(), true));
+        Ok(mb)
     }
 
     /// Open INBOX read-only and return how many messages it holds.
     /// Used to confirm the account works after signing in.
     pub fn inbox_count(&mut self) -> Result<u32, ApiError> {
-        let mailbox = self.session.examine("INBOX").map_err(map_imap_error)?;
+        let mailbox = self.examine_fresh("INBOX")?;
         Ok(mailbox.exists)
     }
 
-    /// Bring the INBOX up to date, given the UIDs already loaded (`known`).
+    /// Bring the INBOX up to date, given the UIDs already loaded (`known`) and
+    /// the previously observed `uid_validity`.
     ///
-    /// Fetches messages newer than the newest known one (up to `page`), reports
-    /// which known messages are gone, and refreshes unread state. If more than
-    /// `page` new messages arrived, the result replaces the list instead.
-    pub fn sync_inbox(&mut self, known: &[u32], page: u32) -> Result<InboxSync, ApiError> {
-        self.session.examine("INBOX").map_err(map_imap_error)?;
-        let mut all: Vec<u32> = self.session.uid_search("ALL").map_err(map_imap_error)?.into_iter().collect();
-        all.sort_unstable();
-        let total = all.len();
-        let page = page as usize;
-        let newest_known = known.iter().copied().max().unwrap_or(0);
-        let newer: Vec<u32> = all.iter().copied().filter(|&u| u > newest_known).collect();
+    /// Fetches ONLY headers + `BODYSTRUCTURE` (no full bodies) so the inbox list
+    /// updates in a single small round-trip, and avoids `UID SEARCH ALL` completely.
+    pub fn sync_inbox(
+        &mut self,
+        known: &[u32],
+        known_uid_validity: Option<u32>,
+        page: u32,
+    ) -> Result<InboxSync, ApiError> {
+        let mailbox = self.examine_fresh("INBOX")?;
+        let total = mailbox.exists as usize;
+        let uid_validity = mailbox.uid_validity;
 
-        if known.is_empty() || newer.len() > page {
-            let uids = &all[all.len().saturating_sub(page)..];
+        if total == 0 {
             return Ok(InboxSync {
                 replace: true,
-                new: self.fetch_uids(uids)?,
+                new: Vec::new(),
                 removed: Vec::new(),
                 unread: Vec::new(),
-                total,
+                total: 0,
+                uid_validity,
             });
         }
 
-        let removed: Vec<u32> = known.iter().copied().filter(|u| all.binary_search(u).is_err()).collect();
-        let still: Vec<u32> = known.iter().copied().filter(|u| all.binary_search(u).is_ok()).collect();
-        let mut unread = Vec::new();
-        if !still.is_empty() {
-            let flags = self.session.uid_fetch(uid_set(&still), "(UID FLAGS)").map_err(map_imap_error)?;
-            for f in flags.iter() {
-                if let Some(uid) = f.uid {
-                    unread.push((uid, is_unread(f.flags())));
-                }
+        let validity_changed = match (known_uid_validity, uid_validity) {
+            (Some(old), Some(new)) => old != new,
+            _ => false,
+        };
+
+        let page_u32 = page.max(1);
+        if known.is_empty() || validity_changed {
+            let start = mailbox.exists.saturating_sub(page_u32 - 1).max(1);
+            let range = format!("{start}:{}", mailbox.exists);
+            return Ok(InboxSync {
+                replace: true,
+                new: self.fetch_list_seq(&range)?,
+                removed: Vec::new(),
+                unread: Vec::new(),
+                total,
+                uid_validity,
+            });
+        }
+
+        let newest_known = known.iter().copied().max().unwrap_or(0);
+        // Fast path: if UIDNEXT <= newest_known + 1, no newer message can exist.
+        let newer: Vec<u32> = if mailbox.uid_next.is_some_and(|next| next <= newest_known.saturating_add(1)) {
+            Vec::new()
+        } else {
+            let mut found: Vec<u32> = self
+                .session
+                .uid_search(format!("UID {}:*", newest_known.saturating_add(1)))
+                .map_err(map_imap_error)?
+                .into_iter()
+                // IMAP `UID n:*` always includes the highest UID even if <= newest_known.
+                .filter(|&u| u > newest_known)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+
+        if newer.len() > page_u32 as usize {
+            let start = mailbox.exists.saturating_sub(page_u32 - 1).max(1);
+            let range = format!("{start}:{}", mailbox.exists);
+            return Ok(InboxSync {
+                replace: true,
+                new: self.fetch_list_seq(&range)?,
+                removed: Vec::new(),
+                unread: Vec::new(),
+                total,
+                uid_validity,
+            });
+        }
+
+        // Single round-trip both refreshes unread flags AND detects removed UIDs:
+        // RFC 3501 omits expunged UIDs from `UID FETCH <set>`.
+        let flags = self
+            .session
+            .uid_fetch(uid_set(known), "(UID FLAGS)")
+            .map_err(map_imap_error)?;
+        let mut seen = HashSet::with_capacity(flags.len());
+        let mut unread = Vec::with_capacity(flags.len());
+        for f in flags.iter() {
+            if let Some(uid) = f.uid {
+                seen.insert(uid);
+                unread.push((uid, is_unread(f.flags())));
             }
         }
+        let removed: Vec<u32> = known.iter().copied().filter(|u| !seen.contains(u)).collect();
+
+        // If every previously cached UID was deleted elsewhere but INBOX isn't empty,
+        // reload the newest page directly so the inbox isn't left blank.
+        if seen.is_empty() && newer.is_empty() && total > 0 {
+            let start = mailbox.exists.saturating_sub(page_u32 - 1).max(1);
+            let range = format!("{start}:{}", mailbox.exists);
+            return Ok(InboxSync {
+                replace: true,
+                new: self.fetch_list_seq(&range)?,
+                removed: Vec::new(),
+                unread: Vec::new(),
+                total,
+                uid_validity,
+            });
+        }
+
         Ok(InboxSync {
             replace: false,
-            new: self.fetch_uids(&newer)?,
+            new: self.fetch_list_uids(&newer)?,
             removed,
             unread,
             total,
+            uid_validity,
         })
     }
 
-    /// Fetch up to `page` INBOX messages older than UID `oldest`.
+    /// Fetch up to `page` INBOX messages older than UID `oldest` (headers + BODYSTRUCTURE).
     /// Returns the messages and the current INBOX size.
     pub fn fetch_older(&mut self, oldest: u32, page: u32) -> Result<(Vec<Message>, usize), ApiError> {
-        let mailbox = self.session.examine("INBOX").map_err(map_imap_error)?;
-        if oldest <= 1 {
-            return Ok((Vec::new(), mailbox.exists as usize));
+        let mailbox = self.examine_fresh("INBOX")?;
+        let total = mailbox.exists as usize;
+        if oldest <= 1 || total == 0 {
+            return Ok((Vec::new(), total));
         }
+        let page_u32 = page.max(1);
+
+        // Fast path: ask for `oldest`'s sequence number so we can fetch the preceding
+        // `page` sequence numbers directly without scanning all older UIDs.
+        if let Ok(fetched) = self.session.uid_fetch(oldest.to_string(), "(UID)")
+            && let Some(f) = fetched.iter().find(|f| f.uid == Some(oldest))
+        {
+            let seq = f.message;
+            if seq <= 1 {
+                return Ok((Vec::new(), total));
+            }
+            let end = seq - 1;
+            let start = end.saturating_sub(page_u32 - 1).max(1);
+            let range = format!("{start}:{end}");
+            return Ok((self.fetch_list_seq(&range)?, total));
+        }
+
+        // Fallback if `oldest` was deleted on the server since it was loaded.
         let mut older: Vec<u32> = self
             .session
             .uid_search(format!("UID 1:{}", oldest - 1))
             .map_err(map_imap_error)?
             .into_iter()
-            // Servers may return the highest UID for a range past the end.
             .filter(|&u| u < oldest)
             .collect();
         older.sort_unstable();
-        let uids = &older[older.len().saturating_sub(page as usize)..];
-        Ok((self.fetch_uids(uids)?, mailbox.exists as usize))
+        let uids = &older[older.len().saturating_sub(page_u32 as usize)..];
+        Ok((self.fetch_list_uids(uids)?, total))
     }
 
-    /// Fetch and parse the given UIDs in the currently open mailbox, newest first.
-    ///
-    /// Headers come first; full bodies are then fetched only for messages up to
-    /// `MAX_BODY_BYTES`. `BODY.PEEK` never marks mail as read.
-    fn fetch_uids(&mut self, uids: &[u32]) -> Result<Vec<Message>, ApiError> {
+    /// Fetch minimal headers + `BODYSTRUCTURE` for a sequence range (`"start:end"`).
+    fn fetch_list_seq(&mut self, seq_set: &str) -> Result<Vec<Message>, ApiError> {
+        let fetched = self
+            .session
+            .fetch(seq_set, LIST_FETCH_QUERY)
+            .map_err(map_imap_error)?;
+        Ok(parse_list_fetches(&fetched))
+    }
+
+    /// Fetch minimal headers + `BODYSTRUCTURE` for explicit UIDs.
+    fn fetch_list_uids(&mut self, uids: &[u32]) -> Result<Vec<Message>, ApiError> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        let parser = MessageParser::new();
-        let mut messages = Vec::new();
-        let mut small = Vec::new();
-        let headers = self
+        let fetched = self
             .session
-            .uid_fetch(uid_set(uids), "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])")
+            .uid_fetch(uid_set(uids), LIST_FETCH_QUERY)
             .map_err(map_imap_error)?;
-        for f in headers.iter() {
-            let Some(uid) = f.uid else { continue };
-            let raw = f.header().unwrap_or_default();
-            messages.push(parse_message(&parser, uid, raw, is_unread(f.flags())));
-            if f.size.is_some_and(|s| s <= MAX_BODY_BYTES) {
-                small.push(uid);
-            }
+        Ok(parse_list_fetches(&fetched))
+    }
+
+    /// Fetch readable text bodies for a batch of INBOX messages.
+    ///
+    /// Uses `BodyPartHint` (from `BODYSTRUCTURE`) to download ONLY the text/plain
+    /// or text/html MIME part, batching messages that share the same part path
+    /// into a single IMAP round-trip and skipping attachments altogether.
+    /// Returns `(uid, body, snippet)` for every requested UID.
+    pub fn fetch_bodies(
+        &mut self,
+        targets: &[(u32, Option<BodyPartHint>, u32)],
+    ) -> Result<Vec<(u32, String, String)>, ApiError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
         }
-        if !small.is_empty() {
-            let bodies = self
-                .session
-                .uid_fetch(uid_set(&small), "(UID BODY.PEEK[])")
-                .map_err(map_imap_error)?;
-            for f in bodies.iter() {
-                let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
-                if let Some(m) = messages.iter_mut().find(|m| m.uid == uid) {
-                    let unread = m.unread;
-                    *m = parse_message(&parser, uid, raw, unread);
+        self.ensure_examined("INBOX")?;
+
+        let parser = MessageParser::new();
+        let mut results: HashMap<u32, (String, String)> = HashMap::with_capacity(targets.len());
+        let mut by_section: BTreeMap<String, Vec<(u32, BodyPartHint, u32)>> = BTreeMap::new();
+        let mut fallback_uids: Vec<u32> = Vec::new();
+
+        for (uid, hint, size) in targets {
+            match hint {
+                Some(h) if !h.section.is_empty() && h.octets <= MAX_BODY_BYTES => {
+                    by_section
+                        .entry(h.section_str())
+                        .or_default()
+                        .push((*uid, h.clone(), *size));
+                }
+                Some(_) => {
+                    // Text part itself is over MAX_BODY_BYTES; mark loaded with empty body.
+                    results.insert(*uid, (String::new(), String::new()));
+                }
+                None => {
+                    if *size == 0 || *size <= MAX_BODY_BYTES {
+                        fallback_uids.push(*uid);
+                    } else {
+                        results.insert(*uid, (String::new(), String::new()));
+                    }
                 }
             }
         }
-        messages.sort_by_key(|m| std::cmp::Reverse(m.date));
-        Ok(messages)
+
+        // Batch targeted MIME part fetches by section path (e.g. "1", "1.1", "1.2").
+        for (section_str, group) in by_section {
+            let uids: Vec<u32> = group.iter().map(|(u, _, _)| *u).collect();
+            let hints: HashMap<u32, (&BodyPartHint, u32)> =
+                group.iter().map(|(u, h, s)| (*u, (h, *s))).collect();
+            let section_path = SectionPath::Part(group[0].1.section.clone(), None);
+            let query = format!("(UID BODY.PEEK[{section_str}])");
+            let fetched = self
+                .session
+                .uid_fetch(uid_set(&uids), &query)
+                .map_err(map_imap_error)?;
+            for f in fetched.iter() {
+                let Some(uid) = f.uid else { continue };
+                let Some((hint, size)) = hints.get(&uid) else { continue };
+                if let Some(raw) = f.section(&section_path).or_else(|| {
+                    (hint.section.as_slice() == [1]).then(|| f.text()).flatten()
+                }) {
+                    let body = decode_body_part(&parser, hint, raw);
+                    let snip = snippet(&body);
+                    results.insert(uid, (body, snip));
+                } else if *size <= MAX_BODY_BYTES {
+                    fallback_uids.push(uid);
+                } else {
+                    results.insert(uid, (String::new(), String::new()));
+                }
+            }
+            // Any UID the server omitted (e.g. deleted in the meantime) or didn't return section data for.
+            for (uid, _, size) in &group {
+                if !results.contains_key(uid) && !fallback_uids.contains(uid) {
+                    if *size <= MAX_BODY_BYTES {
+                        // Could have been deleted; don't re-fetch unless we got a response.
+                        results.insert(*uid, (String::new(), String::new()));
+                    } else {
+                        results.insert(*uid, (String::new(), String::new()));
+                    }
+                }
+            }
+        }
+
+        // Fallback for messages without a usable BODYSTRUCTURE hint.
+        if !fallback_uids.is_empty() {
+            fallback_uids.sort_unstable();
+            fallback_uids.dedup();
+            let fetched = self
+                .session
+                .uid_fetch(uid_set(&fallback_uids), "(UID BODY.PEEK[])")
+                .map_err(map_imap_error)?;
+            for f in fetched.iter() {
+                let Some(uid) = f.uid else { continue };
+                if let Some(raw) = f.body() {
+                    let msg = parse_message(&parser, uid, raw, false);
+                    results.insert(uid, (msg.body, msg.snippet));
+                } else {
+                    results.insert(uid, (String::new(), String::new()));
+                }
+            }
+            for uid in fallback_uids {
+                results.entry(uid).or_insert_with(|| (String::new(), String::new()));
+            }
+        }
+
+        Ok(targets
+            .iter()
+            .filter_map(|(uid, _, _)| results.remove(uid).map(|(b, s)| (*uid, b, s)))
+            .collect())
     }
 
-    /// Fetch only the headers of the given UIDs in the open mailbox.
-    fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<Message>, ApiError> {
+    /// Fetch only the minimal headers needed for search preview or verification.
+    fn fetch_headers(&mut self, uids: &[u32], from_only: bool) -> Result<Vec<Message>, ApiError> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = if from_only { FROM_ONLY_HEADER_QUERY } else { PREVIEW_HEADER_QUERY };
         let parser = MessageParser::new();
         let mut messages = Vec::with_capacity(uids.len());
         for chunk in uids.chunks(HEADER_BATCH) {
             let fetched = self
                 .session
-                .uid_fetch(uid_set(chunk), "(UID FLAGS BODY.PEEK[HEADER])")
+                .uid_fetch(uid_set(chunk), query)
                 .map_err(map_imap_error)?;
             for f in fetched.iter() {
                 let Some(uid) = f.uid else { continue };
-                messages.push(parse_message(&parser, uid, f.header().unwrap_or_default(), is_unread(f.flags())));
+                let mut m = parse_message(&parser, uid, f.header().unwrap_or_default(), is_unread(f.flags()));
+                m.body_loaded = false;
+                messages.push(m);
             }
         }
         Ok(messages)
     }
 
-    /// All folders, with their attributes.
-    fn folders(&mut self) -> Result<Vec<(String, Vec<NameAttribute<'static>>)>, ApiError> {
-        let names = self.session.list(None, Some("*")).map_err(map_imap_error)?;
-        Ok(names
-            .iter()
-            .map(|n| (n.name().to_owned(), n.attributes().iter().map(|a| a.clone().into_owned()).collect()))
-            .collect())
+    /// All folders, with their attributes (cached per connection).
+    fn folders(&mut self) -> Result<&[(String, Vec<NameAttribute<'static>>)], ApiError> {
+        if self.folders_cache.is_none() {
+            let names = self.session.list(None, Some("*")).map_err(map_imap_error)?;
+            let list = names
+                .iter()
+                .map(|n| (n.name().to_owned(), n.attributes().iter().map(|a| a.clone().into_owned()).collect()))
+                .collect();
+            self.folders_cache = Some(list);
+        }
+        Ok(self.folders_cache.as_deref().unwrap_or(&[]))
     }
 
     /// Name of the folder with a special-use attribute (e.g. `\Trash`), or, if
@@ -297,7 +554,21 @@ impl MailClient {
     }
 
     fn trash_mailbox(&mut self) -> Result<String, ApiError> {
-        self.special_mailbox(NameAttribute::Trash, &["Deleted Items", "Deleted", "Trash"])
+        if let Some(cached) = &self.trash_cache {
+            return Ok(cached.clone());
+        }
+        let name = self.special_mailbox(NameAttribute::Trash, &["Deleted Items", "Deleted", "Trash"])?;
+        self.trash_cache = Some(name.clone());
+        Ok(name)
+    }
+
+    fn all_mail_mailbox(&mut self) -> Result<String, ApiError> {
+        if let Some(cached) = &self.all_mail_cache {
+            return Ok(cached.clone());
+        }
+        let name = self.special_mailbox(NameAttribute::All, &[])?;
+        self.all_mail_cache = Some(name.clone());
+        Ok(name)
     }
 
     /// Folders an Outlook account-wide search covers: everything selectable
@@ -310,34 +581,36 @@ impl MailClient {
         let skip_names = ["deleted items", "deleted", "trash", "junk email", "junk", "outbox"];
         Ok(self
             .folders()?
-            .into_iter()
+            .iter()
             .filter(|(name, attrs)| {
                 let lower = name.to_lowercase();
                 !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect | NameAttribute::Trash | NameAttribute::Junk))
                     && !skip_names.contains(&lower.as_str())
                     && !lower.starts_with("sync issues")
             })
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.clone())
             .collect())
     }
 
     /// Count the messages matching a search anywhere in the account, and
-    /// return up to `sample` of the newest ones.
+    /// return up to `sample` of the newest ones (headers only — no body download).
     pub fn search_all_mail(&mut self, search: &Search, sample: usize) -> Result<(usize, Vec<Message>), ApiError> {
         match self.provider {
             Provider::Gmail => {
-                let all_mail = self.special_mailbox(NameAttribute::All, &[])?;
-                self.session.examine(&all_mail).map_err(map_imap_error)?;
+                let all_mail = self.all_mail_mailbox()?;
+                self.examine_fresh(&all_mail)?;
                 let mut uids = self.gmail_search(search)?;
                 uids.sort_unstable();
                 let newest = &uids[uids.len().saturating_sub(sample)..];
-                Ok((uids.len(), self.fetch_uids(newest)?))
+                let mut preview = self.fetch_headers(newest, false)?;
+                preview.sort_by_key(|m| std::cmp::Reverse(m.date));
+                Ok((uids.len(), preview))
             }
             Provider::Outlook => {
                 let mut count = 0;
                 let mut found = Vec::new();
                 for folder in self.searchable_folders(search.inbox_only)? {
-                    self.session.examine(&folder).map_err(map_imap_error)?;
+                    self.examine_fresh(&folder)?;
                     let matched = self.verified_search(search)?;
                     count += matched.len();
                     found.extend(matched);
@@ -365,11 +638,15 @@ impl MailClient {
         let trash = self.trash_mailbox()?;
         match self.provider {
             Provider::Gmail => {
-                let all_mail = self.special_mailbox(NameAttribute::All, &[])?;
-                self.session.select(&all_mail).map_err(map_imap_error)?;
+                let all_mail = self.all_mail_mailbox()?;
+                self.select_fresh(&all_mail)?;
                 let mut uids = self.gmail_search(search)?;
                 uids.sort_unstable();
-                let total = uids.len().max(1) as f32;
+                if uids.is_empty() {
+                    progress(1.0, 0);
+                    return Ok(0);
+                }
+                let total = uids.len() as f32;
                 self.move_uids(&uids, &trash, &mut |moved| progress(moved as f32 / total, moved))?;
                 progress(1.0, uids.len());
                 Ok(uids.len())
@@ -380,9 +657,15 @@ impl MailClient {
                 let mut moved = 0;
                 for (i, folder) in folders.iter().enumerate() {
                     progress(i as f32 / n, moved);
-                    self.session.select(folder).map_err(map_imap_error)?;
+                    let mb = self.select_fresh(folder)?;
+                    if mb.exists == 0 {
+                        continue;
+                    }
                     let uids: Vec<u32> = self.verified_search(search)?.iter().map(|m| m.uid).collect();
-                    let len = uids.len().max(1) as f32;
+                    if uids.is_empty() {
+                        continue;
+                    }
+                    let len = uids.len() as f32;
                     self.move_uids(&uids, &trash, &mut |done| {
                         progress((i as f32 + done as f32 / len) / n, moved + done)
                     })?;
@@ -400,14 +683,17 @@ impl MailClient {
     pub fn trash_everything_with_progress(&mut self, progress: &mut dyn FnMut(f32, usize)) -> Result<usize, ApiError> {
         let trash = self.trash_mailbox()?;
         let folders = match self.provider {
-            Provider::Gmail => vec![self.special_mailbox(NameAttribute::All, &[])?],
+            Provider::Gmail => vec![self.all_mail_mailbox()?],
             Provider::Outlook => self.searchable_folders(false)?,
         };
         let n = folders.len().max(1) as f32;
         let mut moved = 0;
         for (i, folder) in folders.iter().enumerate() {
             progress(i as f32 / n, moved);
-            self.session.select(folder).map_err(map_imap_error)?;
+            let mb = self.select_fresh(folder)?;
+            if mb.exists == 0 {
+                continue;
+            }
             let mut uids: Vec<u32> = self.session.uid_search("ALL").map_err(map_imap_error)?.into_iter().collect();
             uids.sort_unstable();
             let len = uids.len().max(1) as f32;
@@ -420,15 +706,18 @@ impl MailClient {
 
     /// Move specific INBOX messages to Trash.
     pub fn trash_inbox_uids(&mut self, uids: &[u32]) -> Result<usize, ApiError> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
         let trash = self.trash_mailbox()?;
-        self.session.select("INBOX").map_err(map_imap_error)?;
+        self.ensure_selected("INBOX")?;
         self.move_uids(uids, &trash, &mut |_| {})?;
         Ok(uids.len())
     }
 
     /// `on_batch` gets the running total moved after each batch.
     fn move_uids(&mut self, uids: &[u32], mailbox: &str, on_batch: &mut dyn FnMut(usize)) -> Result<(), ApiError> {
-        // Small batches keep each UID MOVE well under server line-length limits
+        // Batches keep each UID MOVE well under server line-length limits
         // and make a failure affect only one batch.
         let mut moved = 0;
         for chunk in uids.chunks(MOVE_BATCH) {
@@ -466,11 +755,15 @@ impl MailClient {
         for c in criteria {
             uids.extend(self.session.uid_search(c).map_err(map_imap_error)?);
         }
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
         uids.sort_unstable();
         uids.dedup();
+        let from_only = search.subject.is_empty() && search.older_than_days == 0;
         let now = Local::now();
         Ok(self
-            .fetch_headers(&uids)?
+            .fetch_headers(&uids, from_only)?
             .into_iter()
             .filter(|m| search.matches(m, now))
             .collect())
@@ -486,7 +779,7 @@ impl MailClient {
 pub struct InboxSync {
     /// Discard the current list and use `new` instead.
     pub replace: bool,
-    /// Newly fetched messages, newest first.
+    /// Newly fetched messages (headers + `BODYSTRUCTURE`), newest first.
     pub new: Vec<Message>,
     /// Known UIDs no longer in INBOX (deleted or archived elsewhere).
     pub removed: Vec<u32>,
@@ -494,10 +787,159 @@ pub struct InboxSync {
     pub unread: Vec<(u32, bool)>,
     /// Number of messages in INBOX.
     pub total: usize,
+    /// Server UIDVALIDITY of INBOX, used to detect mailbox rebuilds.
+    pub uid_validity: Option<u32>,
 }
 
 fn is_unread(flags: &[imap::types::Flag<'_>]) -> bool {
     !flags.iter().any(|f| matches!(f, imap::types::Flag::Seen))
+}
+
+fn parse_list_fetches(fetched: &imap::types::Fetches) -> Vec<Message> {
+    let parser = MessageParser::new();
+    let mut messages = Vec::with_capacity(fetched.len());
+    for f in fetched.iter() {
+        let Some(uid) = f.uid else { continue };
+        let raw = f.header().unwrap_or_default();
+        let mut msg = parse_message(&parser, uid, raw, is_unread(f.flags()));
+        msg.size = f.size.unwrap_or(0);
+        msg.body_loaded = false;
+        msg.body_part = f.bodystructure().and_then(pick_text_part);
+        messages.push(msg);
+    }
+    messages.sort_by_key(|m| std::cmp::Reverse(m.date));
+    messages
+}
+
+/// Choose the best readable text MIME part (`text/plain` preferred over `text/html`)
+/// from an IMAP `BODYSTRUCTURE`, ignoring attachments.
+fn pick_text_part(bs: &BodyStructure<'_>) -> Option<BodyPartHint> {
+    let mut plain: Option<BodyPartHint> = None;
+    let mut html: Option<BodyPartHint> = None;
+    let mut path = Vec::new();
+    walk_bodystructure(bs, &mut path, true, &mut plain, &mut html);
+    // Prefer non-empty text/plain; fall back to text/html if plain is missing or empty.
+    match (plain, html) {
+        (Some(p), _) if p.octets > 0 => Some(p),
+        (_, Some(h)) => Some(h),
+        (Some(p), None) => Some(p),
+        (None, None) => None,
+    }
+}
+
+fn is_attachment(common: &BodyContentCommon<'_>) -> bool {
+    common
+        .disposition
+        .as_ref()
+        .is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"))
+}
+
+fn charset_param(common: &BodyContentCommon<'_>) -> String {
+    common
+        .ty
+        .params
+        .as_ref()
+        .and_then(|params| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("charset"))
+                .map(|(_, v)| v.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn encoding_name(enc: &ContentEncoding<'_>) -> String {
+    match enc {
+        ContentEncoding::SevenBit => "7bit".into(),
+        ContentEncoding::EightBit => "8bit".into(),
+        ContentEncoding::Binary => "binary".into(),
+        ContentEncoding::Base64 => "base64".into(),
+        ContentEncoding::QuotedPrintable => "quoted-printable".into(),
+        ContentEncoding::Other(s) => s.trim().to_owned(),
+    }
+}
+
+fn record_single_part(
+    common: &BodyContentCommon<'_>,
+    other: &BodyContentSinglePart<'_>,
+    path: &[u32],
+    is_root: bool,
+    plain: &mut Option<BodyPartHint>,
+    html: &mut Option<BodyPartHint>,
+) {
+    if is_attachment(common) || !common.ty.ty.eq_ignore_ascii_case("text") {
+        return;
+    }
+    let is_html = if common.ty.subtype.eq_ignore_ascii_case("plain") {
+        false
+    } else if common.ty.subtype.eq_ignore_ascii_case("html") {
+        true
+    } else {
+        return;
+    };
+    let section = if is_root { vec![1] } else { path.to_vec() };
+    let hint = BodyPartHint {
+        section,
+        is_html,
+        charset: charset_param(common),
+        encoding: encoding_name(&other.transfer_encoding),
+        octets: other.octets,
+    };
+    if is_html {
+        if html.as_ref().is_none_or(|h| h.octets == 0 && hint.octets > 0) {
+            *html = Some(hint);
+        }
+    } else if plain.as_ref().is_none_or(|p| p.octets == 0 && hint.octets > 0) {
+        *plain = Some(hint);
+    }
+}
+
+fn walk_bodystructure(
+    bs: &BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    is_root: bool,
+    plain: &mut Option<BodyPartHint>,
+    html: &mut Option<BodyPartHint>,
+) {
+    match bs {
+        BodyStructure::Text { common, other, .. } | BodyStructure::Basic { common, other, .. } => {
+            record_single_part(common, other, path, is_root, plain, html);
+        }
+        BodyStructure::Multipart { bodies, .. } => {
+            for (idx, child) in bodies.iter().enumerate() {
+                path.push((idx + 1) as u32);
+                walk_bodystructure(child, path, false, plain, html);
+                path.pop();
+            }
+        }
+        BodyStructure::Message { .. } => {}
+    }
+}
+
+/// Decode a single fetched MIME text/html part using `mail_parser` (for full
+/// charset + transfer-encoding support) and `html2text` for HTML parts.
+fn decode_body_part(parser: &MessageParser, hint: &BodyPartHint, raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let subtype = if hint.is_html { "html" } else { "plain" };
+    let mut synthetic = Vec::with_capacity(raw.len() + 128);
+    if hint.charset.is_empty() {
+        synthetic.extend_from_slice(format!("Content-Type: text/{subtype}; charset=utf-8\r\n").as_bytes());
+    } else {
+        synthetic.extend_from_slice(
+            format!("Content-Type: text/{subtype}; charset=\"{}\"\r\n", hint.charset.replace('"', "")).as_bytes(),
+        );
+    }
+    if !hint.encoding.is_empty() {
+        synthetic.extend_from_slice(format!("Content-Transfer-Encoding: {}\r\n", hint.encoding).as_bytes());
+    }
+    synthetic.extend_from_slice(b"\r\n");
+    synthetic.extend_from_slice(raw);
+    match parser.parse(&synthetic) {
+        Some(parsed) => body_text(&parsed),
+        None => String::from_utf8_lossy(raw).replace("\r\n", "\n"),
+    }
 }
 
 /// Compact IMAP sequence set: `[1,2,3,7,9,10]` → `"1:3,7,9:10"`.
@@ -534,6 +976,9 @@ fn parse_message(parser: &MessageParser, uid: u32, raw: &[u8], unread: bool) -> 
         body: String::new(),
         date: None,
         unread,
+        size: raw.len().min(u32::MAX as usize) as u32,
+        body_loaded: true,
+        body_part: None,
     };
     let Some(parsed) = parser.parse(raw) else {
         return msg;
@@ -579,17 +1024,20 @@ fn body_text(parsed: &mail_parser::Message<'_>) -> String {
 }
 
 /// First `SNIPPET_LEN` characters of the body with whitespace collapsed.
-fn snippet(body: &str) -> String {
-    let mut out = String::new();
+pub fn snippet(body: &str) -> String {
+    let mut out = String::with_capacity(SNIPPET_LEN.min(body.len()));
+    let mut chars = 0usize;
     for word in body.split_whitespace() {
-        if out.chars().count() >= SNIPPET_LEN {
+        if chars >= SNIPPET_LEN {
             out.push('…');
             break;
         }
         if !out.is_empty() {
             out.push(' ');
+            chars += 1;
         }
         out.push_str(word);
+        chars += word.chars().count();
     }
     out
 }
@@ -597,6 +1045,8 @@ fn snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imap_proto::types::ContentType;
+    use std::borrow::Cow;
 
     /// Talks to the real Gmail server: run with `cargo test -- --ignored`.
     #[test]
@@ -646,5 +1096,76 @@ Line one\r\nLine   two\r\n";
         let m = parse_message(&MessageParser::new(), 1, raw, false);
         assert_eq!(m.subject, "Big attachment");
         assert!(m.body.is_empty() && m.snippet.is_empty());
+    }
+
+    #[test]
+    fn picks_text_part_from_multipart_bodystructure() {
+        let text_part = |subtype: &'static str, octets: u32| BodyStructure::Text {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("TEXT"),
+                    subtype: Cow::Borrowed(subtype),
+                    params: Some(vec![(Cow::Borrowed("CHARSET"), Cow::Borrowed("UTF-8"))]),
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: None,
+                md5: None,
+                description: None,
+                transfer_encoding: ContentEncoding::QuotedPrintable,
+                octets,
+            },
+            lines: 10,
+            extension: None,
+        };
+        let bs = BodyStructure::Multipart {
+            common: BodyContentCommon {
+                ty: ContentType { ty: Cow::Borrowed("MULTIPART"), subtype: Cow::Borrowed("MIXED"), params: None },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![BodyStructure::Multipart {
+                common: BodyContentCommon {
+                    ty: ContentType { ty: Cow::Borrowed("MULTIPART"), subtype: Cow::Borrowed("ALTERNATIVE"), params: None },
+                    disposition: None,
+                    language: None,
+                    location: None,
+                },
+                bodies: vec![text_part("PLAIN", 120), text_part("HTML", 5000)],
+                extension: None,
+            }],
+            extension: None,
+        };
+        let hint = pick_text_part(&bs).unwrap();
+        assert_eq!(hint.section, vec![1, 1]);
+        assert_eq!(hint.section_str(), "1.1");
+        assert!(!hint.is_html);
+        assert_eq!(hint.charset, "UTF-8");
+        assert_eq!(hint.encoding, "quoted-printable");
+    }
+
+    #[test]
+    fn decodes_quoted_printable_html_part() {
+        let hint = BodyPartHint {
+            section: vec![1, 2],
+            is_html: true,
+            charset: "utf-8".into(),
+            encoding: "quoted-printable".into(),
+            octets: 64,
+        };
+        let body = decode_body_part(&MessageParser::new(), &hint, b"<p>Caf=C3=A9 <b>sale</b></p>");
+        assert!(body.contains("Café") && body.contains("sale") && !body.contains("<p>"), "{body:?}");
+    }
+
+    #[test]
+    fn snippet_truncates_long_text_in_linear_time() {
+        let long = "café ".repeat(500);
+        let s = snippet(&long);
+        assert!(s.ends_with('…'));
+        assert!(s.chars().count() <= SNIPPET_LEN + 10);
     }
 }

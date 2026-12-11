@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -124,15 +124,18 @@ pub fn spawn(ctx: eframe::egui::Context) -> AiHandle {
     AiHandle { tx: cmd_tx, rx: evt_rx, stopped }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(5)))
-        // Loading a model and reading a long prompt can take minutes on a CPU.
-        .timeout_recv_response(Some(Duration::from_secs(600)))
-        .timeout_per_read(Some(Duration::from_secs(180)))
-        .build()
-        .into()
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            // Loading a model and reading a long prompt can take minutes on a CPU.
+            .timeout_recv_response(Some(Duration::from_secs(600)))
+            .timeout_per_read(Some(Duration::from_secs(180)))
+            .build()
+            .into()
+    })
 }
 
 fn endpoint(url: &str, path: &str) -> String {
@@ -334,17 +337,21 @@ fn budget(context: u32) -> usize {
 /// context), cut to at most `max` characters.
 fn excerpt(m: &Message, max: usize) -> String {
     let source = if m.body.trim().is_empty() { &m.snippet } else { &m.body };
-    let mut out = String::new();
+    let mut out = String::with_capacity(max.min(source.len()));
+    let mut chars = 0usize;
     for word in source.split_whitespace() {
         let word = if word.starts_with("http://") || word.starts_with("https://") { "[link]" } else { word };
-        if out.chars().count() + word.chars().count() + 1 > max {
+        let word_chars = word.chars().count();
+        let sep = usize::from(!out.is_empty());
+        if chars + sep + word_chars > max {
             out.push('…');
             break;
         }
-        if !out.is_empty() {
+        if sep > 0 {
             out.push(' ');
         }
         out.push_str(word);
+        chars += sep + word_chars;
     }
     out
 }
@@ -420,6 +427,9 @@ mod tests {
             body: body.into(),
             date: None,
             unread: false,
+            size: 0,
+            body_loaded: true,
+            body_part: None,
         }
     }
 

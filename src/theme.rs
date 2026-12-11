@@ -166,9 +166,8 @@ pub fn card(ui: &egui::Ui) -> egui::Frame {
 
 /// Stable color for a sender, so the same person always gets the same avatar.
 fn hue_index(name: &str) -> usize {
-    name.to_lowercase()
-        .bytes()
-        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)))
+    name.bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b.to_ascii_lowercase())))
         % AVATAR_HUES.len()
 }
 
