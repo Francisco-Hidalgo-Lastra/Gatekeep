@@ -25,7 +25,7 @@ use crate::auth::{self, Account, AuthError, CredentialStore, Provider};
 use crate::cache;
 use crate::filter::{self, Search};
 use crate::mail::{ApiError, InboxSync, Login, MailClient};
-use crate::model::{BodyPartHint, Message};
+use crate::model::{BodyPartHint, BodyText, Message};
 use crate::oauth;
 
 /// Reconnect pooled IMAP sessions that have sat idle longer than this (well
@@ -120,7 +120,7 @@ pub enum Event {
     SyncedAll { account: String, sync: InboxSync },
     Older { account: String, messages: Vec<Message>, total: usize },
     /// Readable bodies fetched lazily (either on demand or via background prefetch).
-    BodiesLoaded { account: String, bodies: Vec<(u32, String, String)> },
+    BodiesLoaded { account: String, bodies: Vec<(u32, BodyText)> },
     SearchResult { search: Search, count: usize, sample: Vec<Message> },
     /// Messages were moved to Trash. `uids` are INBOX UIDs, when known.
     /// `resync` asks the UI to refresh the INBOX afterwards.

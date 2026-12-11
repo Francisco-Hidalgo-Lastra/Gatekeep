@@ -328,6 +328,7 @@ mod tests {
             size: 0,
             body_loaded: true,
             body_part: None,
+            rich: None,
         }
     }
 

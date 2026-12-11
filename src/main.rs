@@ -1,5 +1,6 @@
 mod app;
 mod auth;
+mod body;
 mod cache;
 mod config;
 mod filter;

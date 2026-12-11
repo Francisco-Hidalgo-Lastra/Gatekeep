@@ -18,7 +18,8 @@ use mail_parser::{MessageParser, PartKind};
 
 use crate::auth::{AuthError, Provider};
 use crate::filter::Search;
-use crate::model::{Address, BodyPartHint, Message};
+use crate::body;
+use crate::model::{Address, BodyPartHint, BodyText, Message};
 
 const IMAP_PORT: u16 = 993;
 /// Messages (or individual text parts) larger than this are skipped so we don't
@@ -396,18 +397,18 @@ impl MailClient {
     /// Uses `BodyPartHint` (from `BODYSTRUCTURE`) to download ONLY the text/plain
     /// or text/html MIME part, batching messages that share the same part path
     /// into a single IMAP round-trip and skipping attachments altogether.
-    /// Returns `(uid, body, snippet)` for every requested UID.
+    /// Returns the decoded body for every requested UID.
     pub fn fetch_bodies(
         &mut self,
         targets: &[(u32, Option<BodyPartHint>, u32)],
-    ) -> Result<Vec<(u32, String, String)>, ApiError> {
+    ) -> Result<Vec<(u32, BodyText)>, ApiError> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
         self.ensure_examined("INBOX")?;
 
         let parser = MessageParser::new();
-        let mut results: HashMap<u32, (String, String)> = HashMap::with_capacity(targets.len());
+        let mut results: HashMap<u32, BodyText> = HashMap::with_capacity(targets.len());
         let mut by_section: BTreeMap<String, Vec<(u32, BodyPartHint, u32)>> = BTreeMap::new();
         let mut fallback_uids: Vec<u32> = Vec::new();
 
@@ -421,13 +422,13 @@ impl MailClient {
                 }
                 Some(_) => {
                     // Text part itself is over MAX_BODY_BYTES; mark loaded with empty body.
-                    results.insert(*uid, (String::new(), String::new()));
+                    results.insert(*uid, BodyText::default());
                 }
                 None => {
                     if *size == 0 || *size <= MAX_BODY_BYTES {
                         fallback_uids.push(*uid);
                     } else {
-                        results.insert(*uid, (String::new(), String::new()));
+                        results.insert(*uid, BodyText::default());
                     }
                 }
             }
@@ -450,13 +451,11 @@ impl MailClient {
                 if let Some(raw) = f.section(&section_path).or_else(|| {
                     (hint.section.as_slice() == [1]).then(|| f.text()).flatten()
                 }) {
-                    let body = decode_body_part(&parser, hint, raw);
-                    let snip = snippet(&body);
-                    results.insert(uid, (body, snip));
+                    results.insert(uid, decode_body_part(&parser, hint, raw));
                 } else if *size <= MAX_BODY_BYTES {
                     fallback_uids.push(uid);
                 } else {
-                    results.insert(uid, (String::new(), String::new()));
+                    results.insert(uid, BodyText::default());
                 }
             }
             // Any UID the server omitted (e.g. deleted in the meantime) or didn't return section data for.
@@ -464,9 +463,9 @@ impl MailClient {
                 if !results.contains_key(uid) && !fallback_uids.contains(uid) {
                     if *size <= MAX_BODY_BYTES {
                         // Could have been deleted; don't re-fetch unless we got a response.
-                        results.insert(*uid, (String::new(), String::new()));
+                        results.insert(*uid, BodyText::default());
                     } else {
-                        results.insert(*uid, (String::new(), String::new()));
+                        results.insert(*uid, BodyText::default());
                     }
                 }
             }
@@ -484,19 +483,19 @@ impl MailClient {
                 let Some(uid) = f.uid else { continue };
                 if let Some(raw) = f.body() {
                     let msg = parse_message(&parser, uid, raw, false);
-                    results.insert(uid, (msg.body, msg.snippet));
+                    results.insert(uid, BodyText { text: msg.body, snippet: msg.snippet, rich: msg.rich });
                 } else {
-                    results.insert(uid, (String::new(), String::new()));
+                    results.insert(uid, BodyText::default());
                 }
             }
             for uid in fallback_uids {
-                results.entry(uid).or_insert_with(|| (String::new(), String::new()));
+                results.entry(uid).or_default();
             }
         }
 
         Ok(targets
             .iter()
-            .filter_map(|(uid, _, _)| results.remove(uid).map(|(b, s)| (*uid, b, s)))
+            .filter_map(|(uid, _, _)| results.remove(uid).map(|b| (*uid, b)))
             .collect())
     }
 
@@ -917,10 +916,10 @@ fn walk_bodystructure(
 }
 
 /// Decode a single fetched MIME text/html part using `mail_parser` (for full
-/// charset + transfer-encoding support) and `html2text` for HTML parts.
-fn decode_body_part(parser: &MessageParser, hint: &BodyPartHint, raw: &[u8]) -> String {
+/// charset + transfer-encoding support), converting HTML parts for display.
+fn decode_body_part(parser: &MessageParser, hint: &BodyPartHint, raw: &[u8]) -> BodyText {
     if raw.is_empty() {
-        return String::new();
+        return BodyText::default();
     }
     let subtype = if hint.is_html { "html" } else { "plain" };
     let mut synthetic = Vec::with_capacity(raw.len() + 128);
@@ -938,7 +937,7 @@ fn decode_body_part(parser: &MessageParser, hint: &BodyPartHint, raw: &[u8]) -> 
     synthetic.extend_from_slice(raw);
     match parser.parse(&synthetic) {
         Some(parsed) => body_text(&parsed),
-        None => String::from_utf8_lossy(raw).replace("\r\n", "\n"),
+        None => plain_body(String::from_utf8_lossy(raw).replace("\r\n", "\n")),
     }
 }
 
@@ -979,6 +978,7 @@ fn parse_message(parser: &MessageParser, uid: u32, raw: &[u8], unread: bool) -> 
         size: raw.len().min(u32::MAX as usize) as u32,
         body_loaded: true,
         body_part: None,
+        rich: None,
     };
     let Some(parsed) = parser.parse(raw) else {
         return msg;
@@ -1004,23 +1004,38 @@ fn parse_message(parser: &MessageParser, uid: u32, raw: &[u8], unread: bool) -> 
     msg.date = parsed
         .date()
         .and_then(|d| Local.timestamp_opt(d.to_timestamp(), 0).single());
-    msg.body = body_text(&parsed);
-    msg.snippet = snippet(&msg.body);
+    let body = body_text(&parsed);
+    msg.body = body.text;
+    msg.snippet = body.snippet;
+    msg.rich = body.rich;
     msg
 }
 
-/// The readable body: the text/plain part, or the HTML part rendered as text.
-fn body_text(parsed: &mail_parser::Message<'_>) -> String {
+/// The readable body: the text/plain part, or the HTML part converted for
+/// display, with plain text for rules and AI prompts.
+fn body_text(parsed: &mail_parser::Message<'_>) -> BodyText {
     let Some(part) = parsed.text_body().next() else {
-        return String::new();
+        return BodyText::default();
     };
     let Some(text) = part.text() else {
-        return String::new();
+        return BodyText::default();
     };
     match part.kind() {
-        PartKind::Html => html2text::from_read(text.as_bytes(), 100).unwrap_or_else(|_| text.into_owned()),
-        _ => text.replace("\r\n", "\n"),
+        PartKind::Html => html_body(&text),
+        _ => plain_body(text.replace("\r\n", "\n")),
     }
+}
+
+fn plain_body(text: String) -> BodyText {
+    BodyText { snippet: snippet(&text), text, rich: None }
+}
+
+fn html_body(html: &str) -> BodyText {
+    let (rich, hidden) = body::from_html(html);
+    let visible = rich.plain_text(false);
+    // The hidden preheader is the preview line the sender wrote for the inbox list.
+    let snippet = snippet(&format!("{hidden} {visible}"));
+    BodyText { text: rich.plain_text(true), snippet, rich: Some(rich) }
 }
 
 /// First `SNIPPET_LEN` characters of the body with whitespace collapsed.
@@ -1158,7 +1173,8 @@ Line one\r\nLine   two\r\n";
             octets: 64,
         };
         let body = decode_body_part(&MessageParser::new(), &hint, b"<p>Caf=C3=A9 <b>sale</b></p>");
-        assert!(body.contains("Café") && body.contains("sale") && !body.contains("<p>"), "{body:?}");
+        assert_eq!(body.text, "Café sale");
+        assert_eq!(body.rich.unwrap().blocks[0].spans[1].text, "sale");
     }
 
     #[test]

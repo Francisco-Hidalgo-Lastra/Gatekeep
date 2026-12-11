@@ -3,6 +3,8 @@
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
+use crate::body::RichBody;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Address {
     pub name: String,
@@ -67,7 +69,7 @@ pub struct Message {
     pub cc: Vec<Address>,
     pub subject: String,
     pub snippet: String,
-    /// Plain-text body (text/plain part, or stripped text/html).
+    /// Plain-text body (text/plain part, or text/html converted to text).
     pub body: String,
     pub date: Option<DateTime<Local>>,
     pub unread: bool,
@@ -80,9 +82,28 @@ pub struct Message {
     /// Best text/plain or text/html MIME part from `BODYSTRUCTURE`, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_part: Option<BodyPartHint>,
+    /// Formatted body for the reading pane, when the readable part is HTML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich: Option<RichBody>,
+}
+
+/// A downloaded message body.
+#[derive(Debug, Clone, Default)]
+pub struct BodyText {
+    pub text: String,
+    pub snippet: String,
+    pub rich: Option<RichBody>,
 }
 
 impl Message {
+    /// Store a downloaded body and mark it loaded.
+    pub fn set_body(&mut self, body: BodyText) {
+        self.body = body.text;
+        self.snippet = body.snippet;
+        self.rich = body.rich;
+        self.body_loaded = true;
+    }
+
     /// Link that opens this message in Gmail's web UI (via a Message-ID search).
     /// `account` selects the signed-in Google account when several are logged in.
     /// `None` if the message has no Message-ID.
@@ -236,6 +257,7 @@ mod tests {
             size: 0,
             body_loaded: true,
             body_part: None,
+            rich: None,
         };
         assert_eq!(
             m.web_url(None).unwrap(),

@@ -62,9 +62,16 @@ fn cache_path(email: &str) -> Option<PathBuf> {
 pub fn load_account(email: &str) -> Option<AccountCache> {
     let path = cache_path(email)?;
     let bytes = std::fs::read(&path).ok()?;
-    let cache: AccountCache = serde_json::from_slice(&bytes).ok()?;
+    let mut cache: AccountCache = serde_json::from_slice(&bytes).ok()?;
     if cache.version != CACHE_VERSION || !cache.account.eq_ignore_ascii_case(email) {
         return None;
+    }
+    // HTML bodies cached before formatted bodies existed were flattened to
+    // text. Download them again.
+    for m in &mut cache.messages {
+        if m.body_loaded && m.rich.is_none() && m.body_part.as_ref().is_some_and(|p| p.is_html) {
+            m.body_loaded = false;
+        }
     }
     Some(cache)
 }
@@ -182,6 +189,7 @@ mod tests {
             size: 123,
             body_loaded: true,
             body_part: None,
+            rich: None,
         };
         let cache = AccountCache::new("me@gmail.com".into(), Some(99), 10, vec![msg]);
         let bytes = serde_json::to_vec(&cache).unwrap();

@@ -10,7 +10,7 @@ use crate::config::{Config, ThemeChoice};
 use crate::filter::{self, BlockedMatcher, DeleteFilter, Search};
 use crate::icons::{self, Icon};
 use crate::mail::InboxSync;
-use crate::model::Message;
+use crate::model::{BodyText, Message};
 use crate::ollama::{self, AiCommand, AiEvent, AiHandle, JobId};
 use crate::rules::{Action as RuleAction, CompiledRules, Field, MatchKind, Rule, Verdict};
 use crate::theme::{self, ButtonVariant, Colors};
@@ -514,19 +514,22 @@ impl GatekeepApp {
             .or_insert_with(|| AccountCache::new(account.to_owned(), sync.uid_validity, sync.total, Vec::new()));
 
         // Preserve any already-fetched bodies when a sync replaces the list.
-        let mut preserved_bodies: HashMap<u32, (String, String)> = HashMap::new();
+        let mut preserved_bodies: HashMap<u32, BodyText> = HashMap::new();
         if sync.replace {
-            for m in &entry.messages {
+            for m in &mut entry.messages {
                 if m.body_loaded {
-                    preserved_bodies.insert(m.uid, (m.body.clone(), m.snippet.clone()));
+                    let body = BodyText {
+                        text: std::mem::take(&mut m.body),
+                        snippet: std::mem::take(&mut m.snippet),
+                        rich: m.rich.take(),
+                    };
+                    preserved_bodies.insert(m.uid, body);
                 }
             }
             entry.messages = sync.new.clone();
             for m in &mut entry.messages {
-                if let Some((body, snippet)) = preserved_bodies.remove(&m.uid) {
-                    m.body = body;
-                    m.snippet = snippet;
-                    m.body_loaded = true;
+                if let Some(body) = preserved_bodies.remove(&m.uid) {
+                    m.set_body(body);
                 }
             }
         } else {
@@ -653,24 +656,22 @@ impl GatekeepApp {
         self.schedule_prefetch_for(account, &self.inbox.messages);
     }
 
-    fn apply_bodies_loaded(&mut self, account: &str, bodies: Vec<(u32, String, String)>) {
+    fn apply_bodies_loaded(&mut self, account: &str, bodies: Vec<(u32, BodyText)>) {
         if bodies.is_empty() {
             return;
         }
-        let mut by_uid: HashMap<u32, (String, String)> = HashMap::with_capacity(bodies.len());
-        for (uid, body, snippet) in bodies {
+        let mut by_uid: HashMap<u32, BodyText> = HashMap::with_capacity(bodies.len());
+        for (uid, body) in bodies {
             self.body_requested.remove(&(account.to_owned(), uid));
-            by_uid.insert(uid, (body, snippet));
+            by_uid.insert(uid, body);
         }
 
         // Update the account cache and schedule an async coalesced disk save.
         if let Some(cached) = self.account_caches.get_mut(account) {
             let mut changed = false;
             for m in &mut cached.messages {
-                if let Some((body, snippet)) = by_uid.get(&m.uid) {
-                    m.body = body.clone();
-                    m.snippet = snippet.clone();
-                    m.body_loaded = true;
+                if let Some(body) = by_uid.get(&m.uid) {
+                    m.set_body(body.clone());
                     changed = true;
                 }
             }
@@ -681,13 +682,11 @@ impl GatekeepApp {
 
         // Update currently visible inbox messages in O(K) using the index map.
         let mut need_verdict_refresh = false;
-        for (uid, (body, snippet)) in by_uid {
+        for (uid, body) in by_uid {
             let k = (account.to_owned(), uid);
             if let Some(i) = self.inbox.find(&k) {
                 let m = &mut self.inbox.messages[i];
-                m.body = body;
-                m.snippet = snippet;
-                m.body_loaded = true;
+                m.set_body(body);
                 if self.has_body_rules {
                     self.inbox.verdicts[i] = self.compiled_rules.evaluate(m);
                     need_verdict_refresh = true;
@@ -2834,7 +2833,7 @@ impl GatekeepApp {
                                     );
                                 });
                             } else {
-                                rich_ui::render_email_body(ui, &msg.body);
+                                rich_ui::render_email_body(ui, &msg.body, msg.rich.as_ref());
                             }
                         });
                     });
