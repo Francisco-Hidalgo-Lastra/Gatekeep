@@ -3,12 +3,14 @@ mod auth;
 mod cache;
 mod config;
 mod filter;
+mod icons;
 mod mail;
+mod model;
 mod oauth;
 mod ollama;
-mod model;
 mod rules;
 mod theme;
+mod ui;
 mod worker;
 
 fn main() -> eframe::Result {
@@ -17,8 +19,8 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Gatekeep")
             .with_app_id("gatekeep")
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([600.0, 400.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(

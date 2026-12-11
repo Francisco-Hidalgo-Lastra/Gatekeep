@@ -3,7 +3,12 @@
 
 mod app;
 mod data;
+#[allow(dead_code)]
+mod icons;
+#[allow(dead_code)]
 mod theme;
+#[allow(dead_code)]
+mod ui;
 
 fn main() -> eframe::Result {
     // `--light` / `--dark` force a theme; the default follows the system.
