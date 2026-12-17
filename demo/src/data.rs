@@ -3,6 +3,8 @@
 
 use chrono::{DateTime, Duration, Local};
 
+use crate::body::{self, RichBody};
+
 pub const ACCOUNTS: [(&str, &str); 2] = [
     ("alex.rivera@example.com", "Gmail"),
     ("alex.rivera@example.org", "Outlook"),
@@ -45,6 +47,8 @@ pub struct Message {
     pub subject: String,
     pub snippet: String,
     pub body: String,
+    /// Formatted body, for messages sent as HTML.
+    pub rich: Option<RichBody>,
     pub date: DateTime<Local>,
     pub unread: bool,
     /// Names of the display rules that matched (shown as chips).
@@ -80,6 +84,7 @@ fn msg(
         subject: subject.into(),
         snippet,
         body: body.into(),
+        rich: None,
         date: Local::now() - Duration::minutes(minutes_ago),
         unread,
         rules: vec![],
@@ -88,19 +93,38 @@ fn msg(
     }
 }
 
+/// Give `m` an HTML body, as the app shows it after conversion.
+fn with_html(mut m: Message, html: &str) -> Message {
+    let (rich, _) = body::from_html(html);
+    m.body = rich.plain_text(false);
+    m.rich = Some(rich);
+    m
+}
+
 const H: i64 = 60;
 const D: i64 = 24 * H;
 
 pub fn messages() -> Vec<Message> {
     let mut v = vec![
         {
-            let mut m = msg(
+            let m = msg(
                 1048,
                 12,
                 addr("Priya Natarajan", "priya.natarajan@contoso.com"),
                 "Q4 roadmap review — slides attached",
-                "Hi Alex,\n\nAttached are the slides for Thursday's roadmap review. The big changes since last time:\n\n  • Search indexing moves up to November\n  • The mobile beta slips two weeks (waiting on the design pass)\n  • We're dropping the legacy export format in Q1\n\nCould you take a look at section 3 before the meeting? I'd love your take on whether the timeline for the sync rewrite is realistic.\n\nThanks!\nPriya",
+                "Hi Alex, Attached are the slides for Thursday's roadmap review.",
                 true,
+            );
+            let mut m = with_html(
+                m,
+                "<p>Hi Alex,</p>\
+                 <p>Attached are the slides for Thursday's <b>roadmap review</b>. The big changes since last time:</p>\
+                 <ul><li>Search indexing moves up to <b>November</b></li>\
+                 <li>The mobile beta slips two weeks (waiting on the design pass)</li>\
+                 <li>We're dropping the legacy export format in Q1</li></ul>\
+                 <p>Could you take a look at <a href=\"https://contoso.sharepoint.com/roadmap\">section 3</a> before the meeting? \
+                 I'd love your take on whether the timeline for the sync rewrite is realistic.</p>\
+                 <p>Thanks!<br>Priya</p>",
             );
             m.cc = vec![addr("Marcus Webb", "marcus.webb@contoso.com"), addr("Dana Okafor", "dana.okafor@contoso.com")];
             m.rules = vec!["Team"];

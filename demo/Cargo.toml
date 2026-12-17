@@ -10,3 +10,7 @@ description = "Frontend-only copy of Gatekeep with fictional data, for screensho
 [dependencies]
 chrono = "0.4.45"
 eframe = "0.37.0"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40.1"
+png = "0.18.1"
+serde = { version = "1.0.229", features = ["derive"] }

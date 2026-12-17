@@ -2,6 +2,9 @@
 //! Nothing here touches the network, the keychain or the config directory.
 
 mod app;
+#[allow(dead_code)]
+mod body;
+mod capture;
 mod data;
 #[allow(dead_code)]
 mod icons;
@@ -12,11 +15,18 @@ mod ui;
 
 fn main() -> eframe::Result {
     // `--light` / `--dark` force a theme; the default follows the system.
-    let theme = std::env::args().skip(1).find_map(|a| match a.as_str() {
+    // `--screenshot <path>` saves a PNG of the window and exits.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let theme = args.iter().find_map(|a| match a.as_str() {
         "--light" => Some(eframe::egui::ThemePreference::Light),
         "--dark" => Some(eframe::egui::ThemePreference::Dark),
         _ => None,
     });
+    let capture = args
+        .iter()
+        .position(|a| a == "--screenshot")
+        .and_then(|i| args.get(i + 1))
+        .map(|p| capture::Capture::new(p.into()));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Gatekeep")
@@ -28,6 +38,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Gatekeep",
         options,
-        Box::new(move |cc| Ok(Box::new(app::DemoApp::new(cc, theme)))),
+        Box::new(move |cc| Ok(Box::new(app::DemoApp::new(cc, theme, capture)))),
     )
 }

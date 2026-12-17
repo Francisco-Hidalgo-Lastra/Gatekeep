@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, Local};
 use eframe::egui;
 
+use crate::capture::Capture;
 use crate::data::{self, Address, Message};
 use crate::icons::{self, Icon};
 use crate::theme::{self, ButtonVariant, Colors};
@@ -69,6 +70,8 @@ pub struct DemoApp {
     blocked: BlockedDialog,
     summary_open_for: HashSet<u32>,
     report_open: bool,
+    /// Set by `--screenshot`.
+    capture: Option<Capture>,
 }
 
 #[derive(Default)]
@@ -119,7 +122,11 @@ enum RowAction {
 }
 
 impl DemoApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, theme_pref: Option<egui::ThemePreference>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        theme_pref: Option<egui::ThemePreference>,
+        capture: Option<Capture>,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
         let pref = theme_pref.unwrap_or(egui::ThemePreference::Dark);
         cc.egui_ctx.set_theme(pref);
@@ -173,6 +180,7 @@ impl DemoApp {
             blocked: BlockedDialog::default(),
             summary_open_for: HashSet::new(),
             report_open: false,
+            capture,
         }
     }
 
@@ -958,7 +966,7 @@ impl DemoApp {
                         ui.add_space(14.0);
                         theme::card(ui).inner_margin(egui::Margin::symmetric(22, 20)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            rich_ui::render_email_body(ui, &msg.body);
+                            rich_ui::render_email_body(ui, &msg.body, msg.rich.as_ref());
                         });
                     });
             });
@@ -1703,5 +1711,8 @@ impl eframe::App for DemoApp {
         self.toasts_ui(&ctx);
         self.sweep_window(&ctx);
         self.wipe_confirm_window(&ctx);
+        if let Some(capture) = &mut self.capture {
+            capture.update(&ctx);
+        }
     }
 }
